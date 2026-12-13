@@ -1,3 +1,5 @@
 Manifest.toml
 /frontend/node_modules/
 .DS_Store
+/frontend/test-results/
+/frontend/playwright-report/

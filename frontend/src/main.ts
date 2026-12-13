@@ -181,12 +181,6 @@ const segLength = (id: number) => {
 
 // --- floating value box -------------------------------------------------------------------------
 
-interface Field {
-  label: string;
-  value: number;
-  unit?: string;
-  int?: boolean;
-}
 let floatResolve: ((v: any) => void) | null = null;
 
 function placeFloat(el: HTMLElement, at: XY): void {
@@ -198,43 +192,69 @@ function placeFloat(el: HTMLElement, at: XY): void {
 const FBUTTONS = `<div class="fbuttons"><button type="button" class="cancel" title="Cancel (Esc)">${icon("close", 16)}</button><button type="submit" class="ok" title="OK (Enter)">${icon("check", 16)}</button></div>`;
 const TEXT_INPUT = `inputmode="text" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"`;
 const isNumber = (s: string) => /^\s*[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?\s*$/.test(s);
-type Kind = "length" | "angle" | "number";
+type Kind = "length" | "angle" | "number" | "count";
 const unitOf = (k: Kind) => (k === "angle" ? "°" : k === "length" ? model.unit : "");
 const fmtKind = (v: number, k: Kind) => (k === "angle" ? `${fmtNum(deg(v))}°` : k === "length" ? `${fmtNum(v)} ${model.unit}` : fmtNum(v));
 
-/** Ask for a value that may be an expression such as "width / 2", showing its result as you type. */
-function askExpr(title: string, label: string, initial: string, kind: Kind, at: XY = lastTap): Promise<string | null> {
+interface ExprField {
+  label: string;
+  initial: string;
+  kind: Kind;
+}
+/** A typed value: an expression, and a name if it was typed as "name = expression". */
+interface Entry {
+  value: string;
+  name?: string;
+}
+const NAMED = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/;
+function entry(text: string): Entry {
+  const t = text.trim().replace(/^(-?\d+),(\d+)$/, "$1.$2");
+  const m = t.match(NAMED);
+  return m ? { name: m[1], value: m[2].trim() } : { value: t };
+}
+const evalKind = (k: Kind) => (k === "count" ? "number" : k);
+
+/**
+ * Ask for values that may be expressions such as "width / 2", showing each result as you
+ * type. "name = expression" also names the value.
+ */
+function askExprs(title: string, fields: ExprField[], at: XY = lastTap): Promise<Entry[] | null> {
   const el = $("float");
   floatResolve?.(null);
-  el.innerHTML = `<form><div class="ftitle">${escape(title)}</div><label><span>${escape(label)}</span><input name="x" class="expr" ${TEXT_INPUT} value="${escape(initial)}"><em>${unitOf(kind)}</em></label>` +
-    `<div class="preview"></div>${FBUTTONS}</form>`;
+  el.innerHTML = `<form><div class="ftitle">${escape(title)}</div>${fields.map((f, i) =>
+    `<label><span>${escape(f.label)}</span><input name="f${i}" class="expr" ${TEXT_INPUT} value="${escape(f.initial)}"><em>${unitOf(f.kind)}</em></label><div class="preview" data-i="${i}"></div>`).join("")}` +
+    `<div class="hint">Type a number, an expression like <b>width / 2</b>, or <b>name = 10</b> to name it.</div>${FBUTTONS}</form>`;
   placeFloat(el, at);
   const form = el.querySelector("form")!;
-  const input = form.querySelector("input")!;
-  const preview = form.querySelector(".preview") as HTMLElement;
-  input.focus();
-  input.select();
-  let seq = 0;
+  const inputs = [...form.querySelectorAll("input")] as HTMLInputElement[];
+  const previews = [...form.querySelectorAll(".preview")] as HTMLElement[];
+  inputs[0].focus();
+  inputs[0].select();
+  const seq = fields.map(() => 0);
   // null if the expression is fine, else a message
-  const check = async (text: string): Promise<string | null> => {
-    const n = ++seq;
-    const a = await conn.request({ op: "evaluate", expr: text, kind });
-    if (n !== seq) return null;
-    preview.className = a.ok ? "preview" : "preview error";
-    preview.textContent = a.ok ? (isNumber(text) ? "" : `= ${fmtKind(a.result, kind)}`) : humanize(a.error ?? "");
-    return a.ok ? null : preview.textContent;
+  const check = async (i: number): Promise<string | null> => {
+    const { value, name } = entry(inputs[i].value);
+    const n = ++seq[i];
+    const kind = fields[i].kind;
+    const a = await conn.request({ op: "evaluate", expr: value || "?", kind: evalKind(kind) });
+    if (n !== seq[i]) return null;
+    let msg = a.ok ? null : humanize(a.error ?? "");
+    if (a.ok && kind === "count" && !(Number.isInteger(Math.round(a.result * 1e9) / 1e9) && a.result >= 1)) msg = "This needs a whole number of at least 1.";
+    previews[i].className = msg ? "preview error" : "preview";
+    previews[i].textContent = msg ?? (isNumber(value) && !name ? "" : `= ${fmtKind(a.result, kind)}${name ? `, named ${name}` : ""}`);
+    return msg;
   };
-  let timer = 0;
-  input.addEventListener("input", () => {
-    clearTimeout(timer);
-    const text = input.value.trim();
-    if (!text || isNumber(text)) return void ((preview.textContent = ""), (preview.className = "preview"));
-    timer = window.setTimeout(() => check(text), 150);
-  });
-  if (!isNumber(initial)) check(initial);
+  const timers = fields.map(() => 0);
+  inputs.forEach((input, i) =>
+    input.addEventListener("input", () => {
+      clearTimeout(timers[i]);
+      if (!input.value.trim() || isNumber(input.value)) return void ((previews[i].textContent = ""), (previews[i].className = "preview"));
+      timers[i] = window.setTimeout(() => check(i), 150);
+    }));
+  fields.forEach((f, i) => isNumber(f.initial) || check(i));
   return new Promise((resolve) => {
     floatResolve = resolve;
-    const done = (v: string | null) => {
+    const done = (v: Entry[] | null) => {
       el.hidden = true;
       el.innerHTML = "";
       floatResolve = null;
@@ -243,54 +263,27 @@ function askExpr(title: string, label: string, initial: string, kind: Kind, at: 
     };
     form.onsubmit = async (ev) => {
       ev.preventDefault();
-      const text = input.value.trim().replace(/^(-?\d+),(\d+)$/, "$1.$2");
-      if (!text) return;
-      clearTimeout(timer);
-      if (!(await check(text))) done(text);
+      timers.forEach(clearTimeout);
+      if (inputs.some((x) => !x.value.trim())) return;
+      const errors = await Promise.all(fields.map((_, i) => check(i)));
+      if (errors.every((e) => e == null)) done(inputs.map((x) => entry(x.value)));
     };
     form.querySelector(".cancel")!.addEventListener("click", () => done(null));
     form.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") done(null);
     });
   });
+}
+const askExpr = async (title: string, label: string, initial: string, kind: Kind, at: XY = lastTap) =>
+  (await askExprs(title, [{ label, initial, kind }], at))?.[0] ?? null;
+
+/** The expression to send for a value of an operation or feature: a typed name becomes a parameter. */
+async function named(e: Entry, kind: Kind): Promise<string | null> {
+  if (!e.name) return e.value;
+  const a = await run({ op: "parameter", name: e.name, expr: e.value, kind: evalKind(kind) });
+  return a ? e.name : null;
 }
 
-function askAt(title: string, fields: Field[], at: XY = lastTap): Promise<number[] | null> {
-  const el = $("float");
-  floatResolve?.(null);
-  el.innerHTML = `<form><div class="ftitle">${escape(title)}</div>${fields
-    .map((f, i) => `<label><span>${escape(f.label)}</span><input name="f${i}" inputmode="decimal" autocomplete="off" value="${fmtNum(f.value)}"><em>${f.unit ?? ""}</em></label>`)
-    .join("")}${FBUTTONS}</form>`;
-  placeFloat(el, at);
-  const form = el.querySelector("form")!;
-  const first = form.querySelector("input")!;
-  first.focus();
-  first.select();
-  return new Promise((resolve) => {
-    floatResolve = resolve;
-    const done = (v: number[] | null) => {
-      el.hidden = true;
-      el.innerHTML = "";
-      floatResolve = null;
-      svg.focus();
-      resolve(v);
-    };
-    form.onsubmit = (ev) => {
-      ev.preventDefault();
-      const vals = fields.map((f, i) => {
-        const x = Number((form.elements.namedItem(`f${i}`) as HTMLInputElement).value.replace(",", "."));
-        return f.int ? Math.round(x) : x;
-      });
-      if (vals.some((x) => !Number.isFinite(x))) return toast("Please enter a number.", "error");
-      done(vals);
-    };
-    form.querySelector(".cancel")!.addEventListener("click", () => done(null));
-    form.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape") done(null);
-    });
-  });
-}
-const askOne = async (title: string, label: string, value: number, unit = model.unit) => (await askAt(title, [{ label, value, unit }]))?.[0] ?? null;
 
 // --- commands that pick geometry ---------------------------------------------------------------
 
@@ -362,15 +355,15 @@ const DIMENSION: Cmd = {
     if (c == null) {
       if (isRound(a)) {
         const r = await askExpr("Radius", "Radius", fmtNum(model.entities.get(a)!.shape!.radius!), "length");
-        return r != null && addDimension({ type: "Radius", c: a, r });
+        return r != null && addDimension({ type: "Radius", c: a, r: r.value, name: r.name });
       }
       const L = await askExpr("Length", "Length", fmtNum(segLength(a)), "length");
-      return L != null && addDimension({ type: "Distance", a, b: null, d: L });
+      return L != null && addDimension({ type: "Distance", a, b: null, d: L.value, name: L.name });
     }
     const [p, q] = isPt(a) ? [a, c] : [c, a]; // point first
     if (isLin(a) && isLin(c)) {
       const v = await askExpr("Angle", "Angle", fmtNum(currentAngle(a, c)), "angle");
-      return v != null && addDimension({ type: "Angle", a, v: null, b: c, angle: v });
+      return v != null && addDimension({ type: "Angle", a, v: null, b: c, angle: v.value, name: v.name });
     }
     let d0: number;
     if (isPt(q)) d0 = dist(model.xy(p)!, model.xy(q)!);
@@ -379,7 +372,7 @@ const DIMENSION: Cmd = {
       d0 = Math.abs(wedge(l.d, sub(model.xy(p)!, l.p)));
     }
     const d = await askExpr("Distance", "Distance", fmtNum(d0), "length");
-    return d != null && addDimension({ type: "Distance", a: p, b: q, d });
+    return d != null && addDimension({ type: "Distance", a: p, b: q, d: d.value, name: d.name });
   },
 };
 
@@ -395,6 +388,28 @@ async function addDimension(spec: Record<string, unknown>): Promise<Answer | nul
   return a;
 }
 
+// the values of live features that can be edited, with their labels
+const FEATURE_FIELDS: Record<string, [string, string, Kind][]> = {
+  OffsetFeature: [["distance", "Distance", "length"]],
+  LinearPatternFeature: [["n", "Copies", "count"], ["dx", "Spacing x", "length"], ["dy", "Spacing y", "length"]],
+  CircularPatternFeature: [["n", "Copies", "count"], ["angle", "Angle", "angle"]],
+  FilletFeature: [["radius", "Radius", "length"]],
+  ChamferFeature: [["d1", "Distance", "length"], ["d2", "Second distance", "length"]],
+};
+
+/** Ask for feature values; returns field → expression, after creating any named parameters. */
+async function askNamed(title: string, fields: [string, string, Kind][], initial: string[]): Promise<Record<string, string> | null> {
+  const es = await askExprs(title, fields.map(([, label, kind], i) => ({ label, initial: initial[i], kind })));
+  if (!es) return null;
+  const out: Record<string, string> = {};
+  for (const [i, [field, , kind]] of fields.entries()) {
+    const v = await named(es[i], kind);
+    if (v == null) return null;
+    out[field] = v;
+  }
+  return out;
+}
+
 const many = (prompt: string, filter: (id: number) => boolean): Step => ({ prompt: `${prompt}, then press Done`, filter, many: true });
 
 const MODIFY: Cmd[] = [
@@ -402,7 +417,8 @@ const MODIFY: Cmd[] = [
     id: "fillet", label: "Fillet", icon: "fillet", tip: "Round a corner",
     next: two("Pick the first line at the corner", "Pick the second line", isEdge),
     run: async ([[a], [b]]) => {
-      const r = await askOne("Fillet", "Radius", nice(Math.min(segLength(a), segLength(b)) / 4));
+      const e = await askExpr("Fillet", "Radius", fmtNum(nice(Math.min(segLength(a), segLength(b)) / 4)), "length");
+      const r = e && (await named(e, "length"));
       return r != null && run({ op: "fillet", a, b, radius: r });
     },
   },
@@ -410,7 +426,8 @@ const MODIFY: Cmd[] = [
     id: "chamfer", label: "Chamfer", icon: "chamfer", tip: "Cut a corner at an angle",
     next: two("Pick the first line at the corner", "Pick the second line", isSeg),
     run: async ([[a], [b]]) => {
-      const d = await askOne("Chamfer", "Distance", nice(Math.min(segLength(a), segLength(b)) / 4));
+      const e = await askExpr("Chamfer", "Distance", fmtNum(nice(Math.min(segLength(a), segLength(b)) / 4)), "length");
+      const d = e && (await named(e, "length"));
       return d != null && run({ op: "chamfer", a, b, distance: d });
     },
   },
@@ -418,7 +435,8 @@ const MODIFY: Cmd[] = [
     id: "offset", label: "Offset", icon: "offset", key: "o", tip: "Draw a parallel copy at a set distance. It follows the original.",
     next: (d) => (d.length ? null : many("Pick the curves to offset", (id) => isCurve(id) && model.type(id) !== "line")),
     run: async ([ids]) => {
-      const d = await askOne("Offset", "Distance", 2);
+      const e = await askExpr("Offset", "Distance", "2", "length");
+      const d = e && (await named(e, "length"));
       return d != null && run({ op: "feature", feature: { type: "OffsetFeature", sources: ids, distance: d, join: "round" } });
     },
   },
@@ -432,16 +450,16 @@ const MODIFY: Cmd[] = [
     id: "rpattern", label: "Pattern", icon: "rpattern", tip: "Repeat geometry in a row. The copies follow the original.",
     next: (d) => (d.length ? null : many("Pick what to repeat", (id) => !isPt(id))),
     run: async ([ids]) => {
-      const v = await askAt("Pattern", [{ label: "Copies", value: 3, int: true }, { label: "Spacing x", value: 10, unit: model.unit }, { label: "Spacing y", value: 0, unit: model.unit }]);
-      return v && run({ op: "feature", feature: { type: "LinearPatternFeature", sources: ids, dx: v[1], dy: v[2], n: Math.max(1, v[0]) } });
+      const v = await askNamed("Pattern", FEATURE_FIELDS.LinearPatternFeature, ["3", "10", "0"]);
+      return v && run({ op: "feature", feature: { type: "LinearPatternFeature", sources: ids, ...v } });
     },
   },
   {
     id: "cpattern", label: "Circular", icon: "cpattern", tip: "Repeat geometry around a center point. The copies follow the original.",
     next: (d) => (d.length === 0 ? many("Pick what to repeat", (id) => !isPt(id)) : d.length === 1 ? { prompt: "Pick the center point", filter: isPt } : null),
     run: async ([ids, [c]]) => {
-      const v = await askAt("Circular pattern", [{ label: "Copies", value: 6, int: true }, { label: "Angle", value: 360, unit: "°" }]);
-      return v && run({ op: "feature", feature: { type: "CircularPatternFeature", sources: ids, center: c, n: Math.max(1, v[0]), angle: rad(v[1]) } });
+      const v = await askNamed("Circular pattern", FEATURE_FIELDS.CircularPatternFeature, ["6", "360"]);
+      return v && run({ op: "feature", feature: { type: "CircularPatternFeature", sources: ids, center: c, ...v } });
     },
   },
   {
@@ -721,7 +739,7 @@ async function editDimension(id: number, at: XY = lastTap): Promise<void> {
   if (!c || dimValue(c) == null) return;
   if (c.reference) return toast("This dimension only measures. Turn off Measure only to set it.");
   const x = await askExpr(customName(c) ? `${cname(c)} ${c.name}` : cname(c), cname(c), dimText(c), dimKind(c), at);
-  if (x != null && x !== dimText(c)) await run({ op: "set_value", id, value: x });
+  if (x != null && (x.value !== dimText(c) || (x.name && x.name !== c.name))) await run({ op: "set_value", id, value: x.value, name: x.name });
 }
 
 async function deleteSelection(): Promise<void> {
@@ -854,7 +872,14 @@ function renderPalette(): void {
       `${c.expr ? `<div class="muted fx">= ${fmtKind(c.type === "Angle" ? (c.angle as number) : dimValue(c)!, dimKind(c))}</div>` : ""}</div>` +
       `<label class="switch"><input type="checkbox" data-dref="${c.id}" ${c.reference ? "checked" : ""}><span>Measure only</span></label>` +
       `<p class="muted">Use the name in other dimensions. Drag the dimension to move it.</p>` : "";
-    sel = `<p>${label}</p>${dim}<div class="row">${c?.place ? `<button data-act="resetplace">Reset position</button>` : ""}<button data-act="delete">${icon("trash", 16)} Remove</button></div>`;
+    const fields = f ? FEATURE_FIELDS[f.type] ?? [] : [];
+    const fexpr = (f?.expr ?? {}) as Record<string, string>;
+    const fv = (field: string, kind: Kind) => fexpr[field] ?? (kind === "angle" ? fmtNum(deg(f![field] as number)) : fmtNum(f![field] as number));
+    const feat = fields.length ? `<div class="form">${fields.map(([field, lab, kind]) =>
+      `<label><span>${lab}</span><input data-fval="${f!.id}" data-field="${field}" ${TEXT_INPUT} value="${escape(fv(field, kind))}"><em>${unitOf(kind)}</em></label>` +
+      (fexpr[field] ? `<div class="muted fx">= ${kind === "count" ? f![field] : fmtKind(f![field] as number, kind)}</div>` : "")).join("")}</div>` +
+      `<p class="muted">It follows the original. Values can use parameters.</p>` : "";
+    sel = `<p>${label}</p>${dim}${feat}<div class="row">${c?.place ? `<button data-act="resetplace">Reset position</button>` : ""}<button data-act="delete">${icon("trash", 16)} Remove</button></div>`;
   } else sel = `<p class="muted">Tap geometry to select it. Tap again to deselect.</p>`;
   let ga = `<p class="muted">Select one item to see it in geometric algebra.</p>`;
   if (inspected && inspected.id === inspectTarget()) {
@@ -923,9 +948,20 @@ for (const id of ["browser", "palette"]) {
     const id = +(t.dataset.dim ?? t.dataset.dexpr ?? t.dataset.dname ?? t.dataset.dref ?? NaN);
     const c = model.constraints.get(id);
     const text = t.value.trim();
-    if ((t.dataset.dim || t.dataset.dexpr) && c) return void (text && text !== dimText(c) ? ok(await run({ op: "set_value", id, value: text })) : renderPanels());
+    if ((t.dataset.dim || t.dataset.dexpr) && c) {
+      const e = entry(text);
+      return void (e.value && (e.value !== dimText(c) || e.name) ? ok(await run({ op: "set_value", id, value: e.value, name: e.name })) : renderPanels());
+    }
     if (t.dataset.dname && c) return void ok(await run({ op: "rename", old: c.name, new: text }));
     if (t.dataset.dref && c) return void ok(await run({ op: "reference", id, value: t.checked }));
+    if (t.dataset.fval) {
+      const e = entry(t.value);
+      const f = model.features.get(+t.dataset.fval);
+      const kind = FEATURE_FIELDS[f?.type ?? ""]?.find(([k]) => k === t.dataset.field)?.[2];
+      if (!f || !kind || !e.value) return renderPanels();
+      const v = await named(e, kind);
+      return void ok(v == null ? null : await run({ op: "set_value", id: f.id, field: t.dataset.field, value: v }));
+    }
     const p = model.parameters.find((q) => q.name === (t.dataset.pname ?? t.dataset.pexpr ?? t.dataset.pkind));
     if (!p) return;
     if (t.dataset.pname) return void (text !== p.name ? ok(await run({ op: "rename", old: p.name, new: text })) : undefined);

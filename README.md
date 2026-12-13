@@ -36,8 +36,11 @@ hidden.
 - **Parameters**: name the sizes you reuse (say `width = 90` and `wall = width / 15`) in
   the Parameters section, then type expressions like `width - 2 * wall` or `d12 / 2` into
   any dimension. Every dimension has a name you can change in the palette. Units are
-  checked: `width + 3 mm` works, `width + 30°` doesn't. Switch on *Measure only* to have a
-  dimension show a size instead of setting it.
+  checked: `width + 3 mm` works, `width + 30°` doesn't. Typing `name = value` in any value
+  box names it: a dimension gets that name, other values create a parameter. Offsets,
+  patterns, fillets and chamfers take expressions too, e.g. a pattern with `holes` copies;
+  select one to change its values later. Switch on *Measure only* to have a dimension show
+  a size instead of setting it.
 
 Tools work either way round: select geometry and then pick a tool, or pick a tool and
 follow the prompt above the drawing. Values are typed into a small box next to where you
@@ -63,6 +66,8 @@ cd frontend
 npm install
 npm run dev      # http://localhost:5173 with hot reload
 npm run build    # updates frontend/dist
+npx playwright install chromium   # once
+npm run test:e2e # end-to-end tests; start their own server on port 8766
 ```
 
 with the Julia server started as
