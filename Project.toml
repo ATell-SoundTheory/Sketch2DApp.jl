@@ -1,0 +1,31 @@
+name = "Sketch2DApp"
+uuid = "f96f9105-3d02-4965-bc35-cc854aabd51e"
+authors = ["Andreas Tell <atell@soundtheory.com> and contributors"]
+version = "0.1.0-DEV"
+
+[deps]
+CliffordGeometry = "b654d772-39b8-4824-a9e5-f8dff7cd422e"
+Constructions = "6088ff20-74c6-4044-b5d5-b0edd2c291ce"
+HTTP = "cd3eb016-35fb-5094-929b-558a96fad6f3"
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
+Sketch2D = "b7d20295-e3db-4c17-b573-870d54b8160c"
+
+[sources]
+CliffordGeometry = {url = "https://github.com/ATell-SoundTheory/CliffordGeometry.jl"}
+Constructions = {url = "https://github.com/ATell-SoundTheory/Constructions.jl"}
+Sketch2D = {url = "https://github.com/ATell-SoundTheory/Sketch2D.jl"}
+
+[compat]
+CliffordGeometry = "0.1"
+Constructions = "1"
+HTTP = "1.10, 2"
+JSON = "1"
+PrecompileTools = "1"
+julia = "1.10"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]
