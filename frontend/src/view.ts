@@ -130,6 +130,7 @@ export interface RenderState {
   highlight: Set<number>;
   preview: string; // extra SVG (screen coordinates)
   showConstraints: boolean;
+  showDimensions: boolean;
   showPoints: boolean;
   showGrid: boolean;
 }
@@ -309,6 +310,63 @@ export function placementAt(f: DimFrame, w: XY): Place {
   return { radius: Math.max(dist(w, f.vtx), 1e-9) };
 }
 
+interface Box {
+  x: number; // center, screen
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** Where the label of a dimension is drawn (screen), as in dimSvg. */
+function labelBox(v: Viewport, f: DimFrame, place: Place | undefined): Box {
+  const S = (p: XY) => v.toScreen(p);
+  const w = f.text.length * 7.4 + 8;
+  if (f.kind === "linear") {
+    const o = place?.offset ?? DEFAULT_OFFSET / v.scale;
+    const sa2 = S(add(f.a, mul(f.n, o)));
+    const sb2 = S(add(f.b, mul(f.n, o)));
+    const out = norm(sub(sa2, S(f.a)));
+    const m = mul(add(sa2, sb2), 0.5);
+    return { x: m[0], y: m[1] + (out[1] <= 0 ? -5 : 14) - 4, w, h: 16 };
+  }
+  if (f.kind === "radial") {
+    const t = place?.angle ?? (f.arc ? f.arc.start + f.arc.sweep / 2 : Math.PI / 4);
+    const c0 = S(f.center);
+    const onc = S(add(f.center, [f.r * Math.cos(t), f.r * Math.sin(t)]));
+    const su = norm(sub(onc, c0));
+    const p = add(onc, mul(su, 28));
+    return { x: p[0] + (su[0] >= 0 ? w / 2 : -w / 2), y: p[1] + su[1] * 4, w, h: 16 };
+  }
+  const r = (place?.radius ?? DEFAULT_ARC / v.scale) * v.scale;
+  const vs = S(f.vtx);
+  const mid = f.a0 + f.angle / 2;
+  return { x: vs[0] + (r + 16) * Math.cos(mid), y: vs[1] - (r + 16) * Math.sin(mid), w, h: 16 };
+}
+
+const overlaps = (a: Box, b: Box) => Math.abs(a.x - b.x) < (a.w + b.w) / 2 + 2 && Math.abs(a.y - b.y) < (a.h + b.h) / 2 + 2;
+
+/**
+ * A placement for a new dimension `c` whose label does not cover the labels of the other
+ * dimensions, or undefined if the default placement is clear (or nothing better is found).
+ */
+export function freePlacement(v: Viewport, m: Model, c: Constraint): Place | undefined {
+  const f = dimFrame(m, c);
+  if (!f) return undefined;
+  const others: Box[] = [];
+  for (const o of m.constraints.values()) {
+    if (o.id === c.id || !DIMENSIONS.has(o.type)) continue;
+    const g = dimFrame(m, o);
+    if (g) others.push(labelBox(v, g, o.place as Place | undefined));
+  }
+  const clear = (p: Place | undefined) => !others.some((o) => overlaps(o, labelBox(v, f, p)));
+  if (clear(undefined)) return undefined;
+  const cands: Place[] =
+    f.kind === "linear" ? [2, -1, 3, -2, 4, -3, 5].map((k) => ({ offset: (k * DEFAULT_OFFSET) / v.scale }))
+    : f.kind === "radial" ? [1, -1, 2, -2, 3, -3, 4, -4, 6].map((j) => ({ angle: (f.arc ? f.arc.start + f.arc.sweep / 2 : Math.PI / 4) + (j * Math.PI) / 8 }))
+    : [1, 2, 3, 4].map((j) => ({ radius: (DEFAULT_ARC + 24 * j) / v.scale }));
+  return cands.find(clear);
+}
+
 function dimSvg(v: Viewport, f: DimFrame, place: Place | undefined, cls: string, id: number): string {
   const S = (p: XY) => v.toScreen(p);
   const g = (body: string) => `<g class="dim ${cls}" data-constraint="${id}">${body}</g>`;
@@ -398,7 +456,7 @@ export function render(svg: SVGSVGElement, v: Viewport, m: Model, st: RenderStat
     out.push(`<path class="${entityClass(e, st, conflicting)}" d="${d}"/>`);
   }
   for (const c of m.constraints.values())
-    if (DIMENSIONS.has(c.type)) out.push(dimensionSvg(v, m, c, itemClass("", c.id, st, conflict)));
+    if (DIMENSIONS.has(c.type) && (st.showDimensions || st.selectedItem === c.id)) out.push(dimensionSvg(v, m, c, itemClass("", c.id, st, conflict)));
   for (const e of ents) {
     if (e.type !== "point") continue;
     if (!(st.showPoints || st.selection.includes(e.id) || st.hover === e.id || st.highlight.has(e.id))) continue;

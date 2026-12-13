@@ -109,3 +109,84 @@ test("feature values take expressions and new names", async ({ page }) => {
   await page.locator("[data-pexpr=holes]").press("Enter");
   await expect(page.locator("#palette .fx")).toHaveText("= 2");
 });
+
+test("construction mode draws dashed helpers", async ({ page }) => {
+  await open(page);
+  await page.locator("[data-tool=line]:visible").click();
+  await page.locator("#prompt [data-act=consmode]").click();
+  await expect(page.locator("#prompt [data-act=consmode]")).toHaveClass(/on/);
+  const box = (await page.locator("#canvas").boundingBox())!;
+  await page.mouse.click(box.x + box.width / 2 - 80, box.y + box.height / 2 + 40);
+  await page.mouse.click(box.x + box.width / 2 + 80, box.y + box.height / 2 - 40);
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#canvas path.ent.construction")).toHaveCount(1);
+  // and back to normal geometry from the selection
+  await page.keyboard.press("Escape");
+  await section(page, "geometry");
+  await page.locator("#browser li[data-entity]").filter({ hasText: "Line" }).click();
+  await page.locator("#palette [data-cons]").uncheck();
+  await expect(page.locator("#canvas path.ent.construction")).toHaveCount(0);
+});
+
+test("dimensions and constraint icons can be hidden", async ({ page }) => {
+  await open(page, "Mounting bracket");
+  await expect(labels(page).first()).toBeVisible();
+  const n = await labels(page).count();
+  expect(n).toBeGreaterThan(5);
+  await page.locator("#navbar [data-act=togdims]").click();
+  await expect(labels(page)).toHaveCount(0);
+  await expect(page.locator("#canvas .badge").first()).toBeVisible();
+  await page.keyboard.press("b");
+  await expect(page.locator("#canvas .badge")).toHaveCount(0);
+  await page.keyboard.press("v");
+  await expect(labels(page)).toHaveCount(n);
+});
+
+test("names are suggested while typing", async ({ page }) => {
+  await open(page, "Mounting bracket");
+  await addParameter(page, "width", "90");
+  await addParameter(page, "wall", "6");
+  const dim = page.locator("[data-dim='20']");
+  await dim.fill("");
+  await dim.pressSequentially("2 * wi");
+  await expect(page.locator("#suggest")).toBeVisible();
+  await expect(page.locator("#suggest .sitem").first()).toContainText("width");
+  await dim.press("Tab");
+  await expect(dim).toHaveValue("2 * width");
+  await dim.pressSequentially(" - 3 mm");
+  await expect(page.locator("#suggest")).toBeHidden(); // no suggestions for units after numbers
+  await dim.press("Enter");
+  await expect(labels(page).filter({ hasText: "fx: 177" })).toHaveCount(1);
+});
+
+test("sets of parameter values switch the design", async ({ page }) => {
+  await open(page, "Mounting bracket");
+  await addParameter(page, "width", "80");
+  await section(page, "dimensions");
+  await page.locator("[data-dim='20']").fill("width");
+  await page.locator("[data-dim='20']").press("Enter");
+  await page.locator("#cfgname").fill("Small");
+  await page.locator("[data-act=savecfg]").click();
+  await page.locator("[data-pexpr=width]").fill("120");
+  await page.locator("[data-pexpr=width]").press("Enter");
+  await page.locator("#cfgname").fill("Large");
+  await page.locator("[data-act=savecfg]").click();
+  await expect(page.locator("li.config.active")).toHaveText("Large");
+  await page.locator('li.config[data-config="Small"]').click();
+  await expect(labels(page).filter({ hasText: "fx: 80" })).toHaveCount(1);
+  await expect(page.locator("li.config.active")).toHaveText("Small");
+});
+
+test("a new dimension is placed clear of existing labels", async ({ page }) => {
+  await open(page, "Mounting bracket");
+  await page.locator("[data-tool=dimension]:visible").click();
+  await section(page, "geometry");
+  await page.locator("#browser li[data-entity='7']").click();
+  await page.locator("button[data-act=done]").click();
+  await page.locator("#float input").fill("100");
+  await page.locator("#float input").press("Enter");
+  await page.getByRole("button", { name: "Measure it instead" }).click();
+  const a = (await labels(page).filter({ hasText: "(80)" }).boundingBox())!;
+  const b = (await labels(page).filter({ hasText: /^80$/ }).boundingBox())!;
+  expect(Math.abs(a.y - b.y) > 12 || Math.abs(a.x - b.x) > (a.width + b.width) / 2).toBeTruthy();
+});

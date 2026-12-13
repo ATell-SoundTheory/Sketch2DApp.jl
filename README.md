@@ -39,8 +39,14 @@ hidden.
   checked: `width + 3 mm` works, `width + 30°` doesn't. Typing `name = value` in any value
   box names it: a dimension gets that name, other values create a parameter. Offsets,
   patterns, fillets and chamfers take expressions too, e.g. a pattern with `holes` copies;
-  select one to change its values later. Switch on *Measure only* to have a dimension show
-  a size instead of setting it.
+  select one to change its values later. Names are suggested as you type (Tab picks one).
+  Save the parameter values as named sets, like Small and Large, and switch between them.
+  Switch on *Measure only* to have a dimension show a size instead of setting it.
+- **Construction geometry**: switch on *Construction* in the prompt while drawing (or press
+  `X`) to draw dashed helper lines, circles and arcs that don't count as the outline. Turn
+  existing geometry into construction geometry, or back, in the palette.
+- **View**: the buttons next to the zoom controls show or hide dimensions and constraint
+  icons.
 
 Tools work either way round: select geometry and then pick a tool, or pick a tool and
 follow the prompt above the drawing. Values are typed into a small box next to where you
@@ -53,7 +59,8 @@ zoom, scroll with two fingers on a trackpad to pan, and use the mouse wheel or c
 to zoom. Drag points to move them.
 
 **Shortcuts**: `S` select, `L` line, `C` circle, `A` arc, `P` point, `G` guide line,
-`T` trim, `E` extend, `D` dimension, `O` offset, `M` mirror, `X` construction, `F` fit,
+`T` trim, `E` extend, `D` dimension, `O` offset, `M` mirror, `X` construction (while
+drawing: construction mode), `V` show or hide dimensions, `B` constraint icons, `F` fit,
 `Enter` done, `Esc` cancel, `Del` delete, `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo.
 
 ## Development

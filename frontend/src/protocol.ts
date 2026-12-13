@@ -57,11 +57,18 @@ export interface Param {
   error?: string;
 }
 
+export interface Config {
+  name: string;
+  values: Record<string, string>;
+  active: boolean; // the parameters have these values now
+}
+
 export interface Changes {
   entities: Delta<Entity>;
   constraints: Delta<Constraint>;
   features: Delta<Feature>;
   parameters?: Param[];
+  configurations?: Config[];
   unit?: string;
 }
 

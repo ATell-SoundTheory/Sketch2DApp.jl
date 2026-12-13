@@ -87,6 +87,15 @@ li:hover .del, li.selected .del { opacity: 1; }
 .param .pinfo { flex-basis: 100%; display: flex; align-items: center; gap: 8px; padding-left: 6px; }
 .param select { font: inherit; font-size: 12px; color: var(--muted); border: 0; background: transparent; padding: 0; }
 .sbody li.param.conflict em { color: var(--over); }
+#suggest { position: fixed; z-index: 20; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 20px rgb(0 0 0 / 0.14); padding: 3px; max-width: 320px; }
+#suggest[hidden] { display: none; }
+#suggest .sitem { display: flex; justify-content: space-between; gap: 12px; padding: 5px 8px; border-radius: 5px; cursor: pointer; white-space: nowrap; }
+#suggest .sitem span { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+#suggest .sitem:hover, #suggest .sitem.on { background: #ddeefa; }
+.sbody .subhead { margin: 12px 0 4px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+.sbody li.config.active { color: var(--accent); font-weight: 600; }
+.row.save { margin-top: 6px; flex-wrap: nowrap; }
+.row.save input { flex: 1; min-width: 0; font: inherit; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; }
 .form label { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
 .form label span { width: 44px; color: var(--muted); }
 .form input { flex: 1; min-width: 0; font: inherit; padding: 4px 6px; border: 1px solid var(--line); border-radius: 5px; }
@@ -180,6 +189,12 @@ li:hover .del, li.selected .del { opacity: 1; }
 #navbar { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); display: flex; gap: 2px; padding: 3px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 2px 10px rgb(0 0 0 / 0.08); }
 #navbar button { border: 0; background: none; padding: 7px; border-radius: 7px; }
 #navbar button:hover { background: var(--panel2); }
+#navbar .sep { width: 1px; margin: 4px 3px; background: var(--line); }
+#navbar .toggle { color: var(--muted); position: relative; }
+#navbar .toggle.on { color: var(--accent); }
+#navbar .toggle:not(.on)::after { content: ""; position: absolute; left: 6px; right: 6px; top: 50%; border-top: 1.6px solid var(--muted); transform: rotate(-45deg); }
+#prompt .chip { display: flex; align-items: center; gap: 5px; background: var(--panel2); color: var(--text); font-weight: normal; }
+#prompt .chip.on { background: #ddeefa; color: var(--accent); font-weight: 600; }
 #menu { position: fixed; z-index: 10; min-width: 210px; padding: 5px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 30px rgb(0 0 0 / 0.15); }
 #menu[hidden] { display: none; }
 #menu button { display: block; width: 100%; text-align: left; padding: 7px 10px; border: 0; background: none; border-radius: 5px; }

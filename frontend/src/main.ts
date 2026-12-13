@@ -1,8 +1,8 @@
 import "./style.css";
 import { icon } from "./icons";
 import { Model } from "./model";
-import { Connection, type Answer, type Constraint, type Entity, type Param, type XY } from "./protocol";
-import { DIMENSIONS, GLYPH, Viewport, customName, dimFrame, dist, extentPoints, fmtNum, lineOf, pick, pickFeature, placementAt, render, sub, type Place } from "./view";
+import { Connection, type Answer, type Config, type Constraint, type Entity, type Param, type XY } from "./protocol";
+import { DIMENSIONS, GLYPH, Viewport, customName, dimFrame, freePlacement, dist, extentPoints, fmtNum, lineOf, pick, pickFeature, placementAt, render, sub, type Place } from "./view";
 
 const $ = (id: string) => document.getElementById(id)!;
 const conn = new Connection();
@@ -109,7 +109,7 @@ let hover: number | null = null;
 let hoverItem: number | null = null;
 let mouse: XY = [0, 0];
 let lastTap: XY = [0, 0]; // screen
-const opts = { grid: true, snap: true, points: true, constraints: true, browser: true, palette: true };
+const opts = { grid: true, snap: true, points: true, constraints: true, dims: true, cons: false, browser: true, palette: true };
 const open = new Set(["dimensions", "constraints", "features", "selection"]); // expanded sections
 let inspected: { id: number; data: any } | null = null;
 let fitted = false;
@@ -277,6 +277,83 @@ function askExprs(title: string, fields: ExprField[], at: XY = lastTap): Promise
 const askExpr = async (title: string, label: string, initial: string, kind: Kind, at: XY = lastTap) =>
   (await askExprs(title, [{ label, initial, kind }], at))?.[0] ?? null;
 
+// --- name suggestions while typing expressions -------------------------------------------------
+
+const FUNCS = ["sqrt", "abs", "min", "max", "sin", "cos", "tan", "asin", "acos", "atan"];
+const EXPR_INPUTS = "input.expr, input.pexpr, input.dimval, input[data-dexpr], input[data-fval]";
+const suggestBox = document.createElement("div");
+suggestBox.id = "suggest";
+suggestBox.hidden = true;
+document.body.appendChild(suggestBox);
+let suggestFor: HTMLInputElement | null = null;
+let suggestItems: { name: string; insert: string; info: string }[] = [];
+let suggestPick = -1;
+
+function names(): { name: string; insert: string; info: string }[] {
+  const out = model.parameters.map((p) => ({ name: p.name, insert: p.name, info: p.value != null ? fmtKind(p.value, p.kind) : "" }));
+  const dims = [...model.constraints.values()].filter((c) => typeof c.name === "string").sort((a, b) => Number(customName(b)) - Number(customName(a)) || a.id - b.id);
+  for (const c of dims) out.push({ name: c.name as string, insert: c.name as string, info: `${cname(c)} ${c.type === "Angle" ? fmtKind(c.angle as number, "angle") : fmtKind(dimValue(c)!, "length")}` });
+  for (const f of FUNCS) out.push({ name: `${f}( )`, insert: `${f}(`, info: "" });
+  return out;
+}
+const wordBefore = (el: HTMLInputElement) => (el.value.slice(0, el.selectionStart ?? el.value.length).match(/[A-Za-z_][A-Za-z0-9_]*$/) ?? [""])[0];
+
+function updateSuggest(el: HTMLInputElement): void {
+  const w = wordBefore(el);
+  const before = el.value.slice(0, (el.selectionStart ?? 0) - w.length);
+  // not right after a number (that is a unit, as in 3 mm), not for the name in "name = …"
+  if (!w || /\d\s*$/.test(before) || /^\s*[A-Za-z_]\w*$/.test(el.value) && el.classList.contains("pname"))
+    return hideSuggest();
+  suggestItems = names().filter((n) => n.insert.toLowerCase().startsWith(w.toLowerCase()) && n.insert !== w).slice(0, 8);
+  if (!suggestItems.length) return hideSuggest();
+  suggestFor = el;
+  suggestPick = -1;
+  suggestBox.innerHTML = suggestItems.map((n, i) => `<div class="sitem" data-i="${i}"><b>${escape(n.name)}</b><span>${escape(n.info)}</span></div>`).join("");
+  const r = el.getBoundingClientRect();
+  suggestBox.style.left = `${r.left}px`;
+  suggestBox.style.top = `${r.bottom + 2}px`;
+  suggestBox.style.minWidth = `${Math.max(160, r.width)}px`;
+  suggestBox.hidden = false;
+}
+function hideSuggest(): void {
+  suggestBox.hidden = true;
+  suggestFor = null;
+}
+function acceptSuggest(i: number): void {
+  const el = suggestFor;
+  const n = suggestItems[i];
+  if (!el || !n) return;
+  const end = el.selectionStart ?? el.value.length;
+  const start = end - wordBefore(el).length;
+  el.value = el.value.slice(0, start) + n.insert + el.value.slice(end);
+  el.setSelectionRange(start + n.insert.length, start + n.insert.length);
+  hideSuggest();
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+}
+document.addEventListener("input", (ev) => {
+  const el = ev.target as HTMLElement;
+  if (el.matches?.(EXPR_INPUTS)) updateSuggest(el as HTMLInputElement);
+});
+document.addEventListener("focusout", () => setTimeout(() => document.activeElement !== suggestFor && hideSuggest(), 0));
+// capture: before Enter submits the value box or Escape closes it
+document.addEventListener("keydown", (ev) => {
+  if (suggestBox.hidden || ev.target !== suggestFor) return;
+  const move = ev.key === "ArrowDown" ? 1 : ev.key === "ArrowUp" ? -1 : 0;
+  if (move) {
+    suggestPick = (suggestPick + move + suggestItems.length) % suggestItems.length;
+    suggestBox.querySelectorAll(".sitem").forEach((x, i) => x.classList.toggle("on", i === suggestPick));
+  } else if (ev.key === "Tab" || (ev.key === "Enter" && suggestPick >= 0)) acceptSuggest(Math.max(0, suggestPick));
+  else if (ev.key === "Escape") hideSuggest();
+  else return;
+  ev.preventDefault();
+  ev.stopPropagation();
+}, true);
+suggestBox.addEventListener("pointerdown", (ev) => {
+  ev.preventDefault(); // keep the focus in the input
+  const i = (ev.target as HTMLElement).closest(".sitem") as HTMLElement | null;
+  if (i) acceptSuggest(+i.dataset.i!);
+});
+
 /** The expression to send for a value of an operation or feature: a typed name becomes a parameter. */
 async function named(e: Entry, kind: Kind): Promise<string | null> {
   if (!e.name) return e.value;
@@ -355,15 +432,15 @@ const DIMENSION: Cmd = {
     if (c == null) {
       if (isRound(a)) {
         const r = await askExpr("Radius", "Radius", fmtNum(model.entities.get(a)!.shape!.radius!), "length");
-        return r != null && addDimension({ type: "Radius", c: a, r: r.value, name: r.name });
+        return r != null && addDimension({ type: "Radius", c: a, r: r.value, name: r.name }, "r", model.entities.get(a)!.shape!.radius!);
       }
       const L = await askExpr("Length", "Length", fmtNum(segLength(a)), "length");
-      return L != null && addDimension({ type: "Distance", a, b: null, d: L.value, name: L.name });
+      return L != null && addDimension({ type: "Distance", a, b: null, d: L.value, name: L.name }, "d", segLength(a));
     }
     const [p, q] = isPt(a) ? [a, c] : [c, a]; // point first
     if (isLin(a) && isLin(c)) {
       const v = await askExpr("Angle", "Angle", fmtNum(currentAngle(a, c)), "angle");
-      return v != null && addDimension({ type: "Angle", a, v: null, b: c, angle: v.value, name: v.name });
+      return v != null && addDimension({ type: "Angle", a, v: null, b: c, angle: v.value, name: v.name }, "angle", rad(currentAngle(a, c)));
     }
     let d0: number;
     if (isPt(q)) d0 = dist(model.xy(p)!, model.xy(q)!);
@@ -372,18 +449,23 @@ const DIMENSION: Cmd = {
       d0 = Math.abs(wedge(l.d, sub(model.xy(p)!, l.p)));
     }
     const d = await askExpr("Distance", "Distance", fmtNum(d0), "length");
-    return d != null && addDimension({ type: "Distance", a: p, b: q, d: d.value, name: d.name });
+    return d != null && addDimension({ type: "Distance", a: p, b: q, d: d.value, name: d.name }, "d", d0);
   },
 };
 
 // A dimension that other constraints already determine can measure instead.
-async function addDimension(spec: Record<string, unknown>): Promise<Answer | null> {
-  const a = await constrain(spec);
+// `field` holds the value, `now` is the current size: used to keep the new label clear of others
+async function addDimension(spec: Record<string, unknown>, field: string, now: number): Promise<Answer | null> {
+  const typed = String(spec[field]);
+  const guess = isNumber(typed) ? (field === "angle" ? rad(Number(typed)) : Number(typed)) : now;
+  const place = freePlacement(vp, model, { id: -1, ...spec, [field]: guess } as Constraint);
+  const sent = place ? { ...spec, place } : spec;
+  const a = await constrain(sent);
   const id = a?.result as number | undefined;
   if (a && id != null && (a.solve?.conflicting.includes(id) || a.solve?.redundant.includes(id)))
     toast("Other constraints already set this size.", "error", false, {
       label: "Measure it instead",
-      run: async () => (await run({ op: "undo" })) && constrain({ ...spec, reference: true }),
+      run: async () => (await run({ op: "undo" })) && constrain({ ...sent, reference: true }),
     });
   return a;
 }
@@ -615,7 +697,7 @@ const arg = (r: number | XY) => (typeof r === "number" ? r : [r[0], r[1]]);
 async function drawTap(tool: DrawTool, s: XY, tol: number): Promise<void> {
   if (tool === "point") {
     const w = snapped(s);
-    await run({ op: "point", x: w[0], y: w[1] });
+    await run({ op: "point", x: w[0], y: w[1], construction: opts.cons });
     return;
   }
   if (tool === "trim" || tool === "extend") {
@@ -631,7 +713,7 @@ async function drawTap(tool: DrawTool, s: XY, tol: number): Promise<void> {
     const snap = axisSnap(pos(a), pos(b));
     if (typeof b !== "number") b = snap.p;
     if (dist(pos(a), pos(b)) * vp.scale < 3) return void draft.pop();
-    const r = await run({ op: "segment", start: arg(a), end: arg(b) });
+    const r = await run({ op: "segment", start: arg(a), end: arg(b), construction: opts.cons });
     const seg = r ? model.entities.get(r.result) : undefined;
     draft = seg ? [seg.end!] : [];
     if (seg && snap.axis && dist(axisSnap(pos(a), pos(b)).p, pos(b)) < 1e-9) await constrain({ type: snap.axis, a: seg.id, b: null });
@@ -644,12 +726,12 @@ async function drawTap(tool: DrawTool, s: XY, tol: number): Promise<void> {
     const r = dist(pos(draft[0]), pos(draft[1]));
     const c = draft[0];
     draft = [];
-    if (r * vp.scale >= 3) await run({ op: "circle", center: arg(c), radius: r });
+    if (r * vp.scale >= 3) await run({ op: "circle", center: arg(c), radius: r, construction: opts.cons });
   } else if (tool === "arc" && draft.length === 3) {
     const [c, a, b] = draft.map(pos);
     const d = draft;
     draft = [];
-    await run({ op: "arc", center: arg(d[0]), start: arg(d[1]), end: arg(d[2]), ccw: wedge(sub(a, c), sub(b, c)) > 0 });
+    await run({ op: "arc", center: arg(d[0]), start: arg(d[1]), end: arg(d[2]), ccw: wedge(sub(a, c), sub(b, c)) > 0, construction: opts.cons });
   }
   redraw();
   renderPrompt();
@@ -755,6 +837,12 @@ async function deleteSelection(): Promise<void> {
   changed();
 }
 
+async function saveConfiguration(): Promise<void> {
+  const input = document.getElementById("cfgname") as HTMLInputElement | null;
+  const name = input?.value.trim() || `Set ${model.configurations.length + 1}`;
+  await run({ op: "save_configuration", name });
+}
+
 async function addParameter(): Promise<void> {
   let n = model.parameters.length + 1;
   while (model.parameters.some((p) => p.name === `p${n}`)) n++;
@@ -808,8 +896,14 @@ function renderBrowser(): void {
     `<input class="pexpr" data-pexpr="${escape(p.name)}" ${TEXT_INPUT} value="${escape(p.expr)}" title="A number or an expression">` +
     `<button class="del" data-pdel="${escape(p.name)}" title="Remove">${icon("close", 14)}</button>` +
     `<div class="pinfo">${kinds(p)}<em>${p.error ? escape(humanize(p.error)) : p.value != null && !isNumber(p.expr) ? `= ${fmtKind(p.value, p.kind)}` : unitOf(p.kind)}</em></div></li>`;
+  const cfgrow = (c: Config) => `<li class="config ${c.active ? "active" : ""}" data-config="${escape(c.name)}" title="Use these values">` +
+    `${icon(c.active ? "check" : "dot", 16)}<span class="label">${escape(c.name)}</span>` +
+    `<button class="del" data-cdel="${escape(c.name)}" title="Remove">${icon("close", 14)}</button></li>`;
+  const sets = model.parameters.length ? `<div class="subhead">Sets</div>` +
+    (model.configurations.length ? `<ul>${model.configurations.map(cfgrow).join("")}</ul>` : `<p class="muted">Save the current values as a set, like Small or Large, to switch between them.</p>`) +
+    `<div class="row save"><input id="cfgname" ${TEXT_INPUT} placeholder="Set name"><button data-act="savecfg">Save values</button></div>` : "";
   const params = `${model.parameters.length ? `<ul>${model.parameters.map(prow).join("")}</ul>` : `<p class="muted">Name the sizes you reuse, like width or wall, then type them into dimensions: width / 2</p>`}` +
-    `<div class="row"><button data-act="addparam">${icon("plus", 16)} Add parameter</button></div>`;
+    `<div class="row"><button data-act="addparam">${icon("plus", 16)} Add parameter</button></div>` + sets;
   const feats = [...model.features.values()].map((f) =>
     row(f.id, `${FNAME[f.type] ?? f.type}${f.shapes ? "" : ` <span class="warn">can't be built</span>`}`, f.type === "OffsetFeature" ? "offset" : f.type === "MirrorFeature" ? "mirror" : f.type === "CircularPatternFeature" ? "cpattern" : "rpattern", "feature", selectedItem === f.id, "", true)).join("");
   el.innerHTML = `<div class="ptitle">Sketch <span class="muted">${model.unit}</span></div>` +
@@ -861,6 +955,7 @@ function renderPalette(): void {
   let sel: string;
   if (selection.length) {
     sel = `<ul>${selection.map((id) => `<li data-entity="${id}">${icon(iconFor(model.entities.get(id)!), 16)}<span class="label">${name(id)} <span class="muted">${measure(id)}</span></span></li>`).join("")}</ul>` +
+      `<label class="switch"><input type="checkbox" data-cons ${selection.every((id) => model.entities.get(id)?.construction) ? "checked" : ""}><span>Construction</span></label>` +
       `<div class="row"><button data-act="delete">${icon("trash", 16)} Delete</button><button data-act="clear">Clear</button></div>`;
   } else if (selectedItem != null) {
     const c = model.constraints.get(selectedItem);
@@ -893,14 +988,29 @@ function renderPalette(): void {
   }
   el.innerHTML = statusCard() +
     section("selection", "Selection", sel, selection.length || undefined) +
-    section("display", "Display", toggle("grid", "Grid") + toggle("snap", "Snap to grid") + toggle("points", "Points") + toggle("constraints", "Constraint icons")) +
+    section("display", "Display", toggle("grid", "Grid") + toggle("snap", "Snap to grid") + toggle("points", "Points") + toggle("dims", "Dimensions") + toggle("constraints", "Constraint icons")) +
     section("ga", "Geometric algebra", ga) +
     section("help", "Navigation", `<p>Drag empty space to pan. Pinch, scroll with ctrl or use the mouse wheel to zoom. Two-finger scroll on a trackpad pans.</p><p>Tap geometry to select it, then pick a tool. Or pick a tool first and follow the prompt.</p>`);
 }
 
+// Re-render a panel without losing what is being typed in it (e.g. when another tab edits).
+function keepFocus(panel: string, render: () => void): void {
+  const el = document.activeElement as HTMLInputElement | null;
+  if (!el || el.tagName !== "INPUT" || !$(panel).contains(el)) return render();
+  const key = el.id ? `#${CSS.escape(el.id)}` : Object.entries(el.dataset).map(([k, v]) => `[data-${k.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase())}="${CSS.escape(v ?? "")}"]`).join("");
+  const typed = el.value !== el.defaultValue ? el.value : null;
+  const [a, b] = [el.selectionStart, el.selectionEnd];
+  render();
+  const again = key ? ($(panel).querySelector(key.startsWith("#") ? key : `input${key}`) as HTMLInputElement | null) : null;
+  if (!again) return;
+  if (typed != null) again.value = typed;
+  again.focus();
+  if (a != null && b != null) again.setSelectionRange(a, b);
+}
+
 function renderPanels(): void {
-  renderBrowser();
-  renderPalette();
+  keepFocus("browser", renderBrowser);
+  keepFocus("palette", renderPalette);
   renderRibbonState();
   renderPrompt();
 }
@@ -920,6 +1030,10 @@ for (const id of ["browser", "palette"]) {
     if (b?.dataset.del) return void (await run({ op: model.constraints.has(+b.dataset.del) ? "delete_constraint" : "delete_feature", id: +b.dataset.del }));
     if (b?.dataset.pdel) return void (await run({ op: "delete_parameter", name: b.dataset.pdel }));
     if (b?.dataset.act === "addparam") return addParameter();
+    if (b?.dataset.cdel) return void (await run({ op: "delete_configuration", name: b.dataset.cdel }));
+    if (b?.dataset.act === "savecfg") return saveConfiguration();
+    const cfg = (t.closest("li.config") as HTMLElement | null)?.dataset.config;
+    if (cfg) return void (await run({ op: "apply_configuration", name: cfg }));
     if (b?.dataset.act === "delete") return deleteSelection();
     if (b?.dataset.act === "clear") return void ((selection = []), changed());
     if (b?.dataset.act === "resetplace" && selectedItem != null) return void (await run({ op: "place", id: selectedItem, place: {} }));
@@ -942,9 +1056,17 @@ for (const id of ["browser", "palette"]) {
     const t = ev.target as HTMLInputElement;
     if (t.dataset.opt) {
       (opts as any)[t.dataset.opt] = t.checked;
+      renderNavbar();
       return redraw();
     }
-    const ok = (a: Answer | null) => a ?? renderPanels(); // put back what was typed if it failed
+    if (t.dataset.cons != null) {
+      for (const id of selection) if (model.entities.get(id)?.construction !== t.checked) await run({ op: "construction", id, value: t.checked });
+      return;
+    }
+    // what was typed is committed now: redraws show the result rather than keeping the text
+    if (t.tagName === "INPUT" && t.type === "text") t.defaultValue = t.value;
+    // if it failed, show the value as it was again
+    const ok = (a: Answer | null) => a ?? ((document.activeElement as HTMLElement | null)?.blur(), renderPanels());
     const id = +(t.dataset.dim ?? t.dataset.dexpr ?? t.dataset.dname ?? t.dataset.dref ?? NaN);
     const c = model.constraints.get(id);
     const text = t.value.trim();
@@ -1017,7 +1139,14 @@ function renderRibbon(): void {
     group("Dimension", tool(DIMENSION.id, DIMENSION.icon, DIMENSION.label, DIMENSION.tip, DIMENSION.key)) +
     `<div class="compact">${compact}</div>` +
     `<div class="spacer"></div><div class="quick"><button class="qbtn" data-act="browser" title="Show or hide the browser">${icon("left")}</button><button class="qbtn" data-act="palette" title="Show or hide the sketch palette">${icon("right")}</button></div>`;
-  $("navbar").innerHTML = `<button data-act="fit" title="Fit to view (F)">${icon("fit")}</button><button data-act="zoomout" title="Zoom out">${icon("zoomout")}</button><button data-act="zoomin" title="Zoom in">${icon("zoomin")}</button>`;
+  renderNavbar();
+}
+
+function renderNavbar(): void {
+  $("navbar").innerHTML = `<button data-act="fit" title="Fit to view (F)">${icon("fit")}</button><button data-act="zoomout" title="Zoom out">${icon("zoomout")}</button><button data-act="zoomin" title="Zoom in">${icon("zoomin")}</button>` +
+    `<span class="sep"></span>` +
+    `<button data-act="togdims" class="toggle ${opts.dims ? "on" : ""}" title="${opts.dims ? "Hide" : "Show"} dimensions (V)">${icon("dimension")}</button>` +
+    `<button data-act="togcons" class="toggle ${opts.constraints ? "on" : ""}" title="${opts.constraints ? "Hide" : "Show"} constraint icons (B)">${icon("parallel")}</button>`;
 }
 
 function activeTool(): string {
@@ -1052,7 +1181,9 @@ function renderPrompt(): void {
   }
   el.hidden = !title;
   if (!title) return;
-  el.innerHTML = `<b>${escape(title)}</b><span>${escape(text)}</span>${canDone ? `<button data-act="done">Done</button>` : ""}<button class="x" data-act="cancel" title="Close (Esc)">${icon("close", 16)}</button>`;
+  const chip = mode.kind === "draw" && ["line", "circle", "arc", "point"].includes(mode.tool)
+    ? `<button class="chip ${opts.cons ? "on" : ""}" data-act="consmode" title="Draw construction geometry: dashed helpers that don't count as the outline (X)">${icon("construction", 16)} Construction</button>` : "";
+  el.innerHTML = `<b>${escape(title)}</b><span>${escape(text)}</span>${chip}${canDone ? `<button data-act="done">Done</button>` : ""}<button class="x" data-act="cancel" title="Close (Esc)">${icon("close", 16)}</button>`;
 }
 
 async function action(a: string): Promise<void> {
@@ -1064,6 +1195,9 @@ async function action(a: string): Promise<void> {
     case "browser": opts.browser = !opts.browser; renderPanels(); break;
     case "palette": opts.palette = !opts.palette; renderPanels(); break;
     case "done": doneStep(); break;
+    case "consmode": opts.cons = !opts.cons; renderPrompt(); redraw(); break;
+    case "togdims": opts.dims = !opts.dims; renderNavbar(); redraw(); renderPalette(); break;
+    case "togcons": opts.constraints = !opts.constraints; renderNavbar(); redraw(); renderPalette(); break;
     case "cancel": toSelect(); break;
   }
 }
@@ -1176,7 +1310,7 @@ function redraw(): void {
   }
   render(svg, vp, model, {
     selection: activeIds(), hover, selectedItem, hoverItem, highlight, preview: previewSvg(),
-    showConstraints: opts.constraints, showPoints: opts.points, showGrid: opts.grid,
+    showConstraints: opts.constraints, showDimensions: opts.dims, showPoints: opts.points, showGrid: opts.grid,
   });
   renderStatus();
 }
@@ -1396,6 +1530,9 @@ window.addEventListener("keydown", async (ev) => {
   if (ev.key === "Enter") return doneStep();
   if (ev.key === "Delete" || ev.key === "Backspace") return void (ev.preventDefault(), await deleteSelection());
   if (k === "f") return fit();
+  if (k === "v") return action("togdims");
+  if (k === "b") return action("togcons");
+  if (k === "x" && mode.kind === "draw") return action("consmode");
   if (k === "s") return toSelect();
   const d = DRAW.find((x) => x.key === k);
   if (d) return setMode({ kind: "draw", tool: d.id });
