@@ -17,25 +17,35 @@ close(app)
 sync. The server only listens on `127.0.0.1` and only accepts WebSocket connections from
 its own pages.
 
-## Features
+## Using the editor
 
-- Drawing tools: points, segments (chained), construction lines, circles, arcs, trim and
-  extend
-- Constraints from the selection: coincident, on curve, midpoint, horizontal, vertical,
-  parallel, perpendicular, collinear, tangent, equal, concentric, symmetric, fix, and
-  distance, radius and angle dimensions (double-click a dimension to edit it)
-- Editing operations: fillet, chamfer, mirror, tangent lines and tangent circles
-- Live features: offsets, mirrors, fillets, linear and circular patterns
-- Dragging with the constraint solver, undo/redo, and constraint status coloring
-  (blue: under-constrained, black: fully constrained, red: conflicting)
-- A geometric algebra inspector that shows the PGA2D, CGA2D and LSG2D multivectors of
-  the selected entity, or the residual of a selected constraint
-- Examples, and JSON, SVG and DXF export
+The layout follows Fusion 360 and FreeCAD's sketcher: tools in a ribbon at the top, a
+browser with the geometry, dimensions and constraints on the left, and a sketch palette
+with the status, display options and selection on the right. Both side panels can be
+hidden.
 
-Shortcuts: `S` select, `P` point, `L` segment, `I` line, `C` circle, `A` arc, `T` trim,
-`E` extend, `F` fit, `Esc` cancel, `Del` delete, `Ctrl+Z`/`Ctrl+Shift+Z` undo/redo,
-`Ctrl+A` select all. Pan with the right or middle mouse button (or space + drag), zoom
-with the wheel.
+- **Create**: lines (nearly level or upright lines snap and get a horizontal or vertical
+  constraint), circles, arcs, points, guide lines, tangent lines and tangent circles
+- **Modify**: trim, extend, fillet, chamfer, offset, mirror, patterns and construction
+  geometry. Offsets and patterns stay linked and follow the original.
+- **Constrain**: coincident, horizontal/vertical, parallel, perpendicular, tangent, equal,
+  concentric, collinear, midpoint, symmetric and fix
+- **Dimension**: tap a line for its length, a circle for its radius, two points for a
+  distance or two lines for an angle. Tap a dimension to change it.
+
+Tools work either way round: select geometry and then pick a tool, or pick a tool and
+follow the prompt above the drawing. Values are typed into a small box next to where you
+tapped. Blue geometry can still move, black geometry is fully defined, and red shows
+conflicts. The geometric algebra section of the palette shows the selected item as PGA,
+CGA and Lie sphere multivectors.
+
+**Navigation** works with touch, trackpad and mouse: drag empty space to pan, pinch to
+zoom, scroll with two fingers on a trackpad to pan, and use the mouse wheel or ctrl+scroll
+to zoom. Drag points to move them.
+
+**Shortcuts**: `S` select, `L` line, `C` circle, `A` arc, `P` point, `G` guide line,
+`T` trim, `E` extend, `D` dimension, `O` offset, `M` mirror, `X` construction, `F` fit,
+`Enter` done, `Esc` cancel, `Del` delete, `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo.
 
 ## Development
 

@@ -2,19 +2,26 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
     <title>Sketch2D</title>
-    <script type="module" crossorigin src="./assets/index-ClmK1B2w.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-DPwLvURx.css">
+    <script type="module" crossorigin src="./assets/index-B1A9mixO.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-xLoAJ5sh.css">
   </head>
   <body>
-    <header id="toolbar"></header>
-    <main>
-      <div id="canvas-wrap"><svg id="canvas" tabindex="0"></svg></div>
-      <aside id="panel"></aside>
-    </main>
+    <header id="ribbon"></header>
+    <div id="body">
+      <aside id="browser" class="side"></aside>
+      <div id="canvas-wrap">
+        <svg id="canvas" tabindex="0"></svg>
+        <div id="prompt" hidden></div>
+        <div id="float" hidden></div>
+        <div id="navbar"></div>
+      </div>
+      <aside id="palette" class="side"></aside>
+    </div>
     <footer id="statusbar"></footer>
-    <div id="modal" hidden></div>
+    <div id="menu" hidden></div>
     <div id="toast" hidden></div>
+    <input type="file" id="file" accept=".json,application/json" hidden />
   </body>
 </html>

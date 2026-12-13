@@ -1,67 +1,123 @@
 import "./style.css";
+import { icon } from "./icons";
 import { Model } from "./model";
-import { Connection, type Answer, type Constraint, type XY } from "./protocol";
-import { Viewport, dist, extentPoints, lineDir, pick, pickFeature, render } from "./view";
+import { Connection, type Answer, type Constraint, type Entity, type XY } from "./protocol";
+import { DIMENSIONS, GLYPH, Viewport, dist, extentPoints, fmtNum, lineOf, pick, pickFeature, render, sub } from "./view";
 
+const $ = (id: string) => document.getElementById(id)!;
 const conn = new Connection();
 const model = new Model();
 const vp = new Viewport();
-const svg = document.getElementById("canvas") as unknown as SVGSVGElement;
-const wrap = document.getElementById("canvas-wrap")!;
-const panel = document.getElementById("panel")!;
-const toolbar = document.getElementById("toolbar")!;
-const statusbar = document.getElementById("statusbar")!;
+const svg = $("canvas") as unknown as SVGSVGElement;
+const wrap = $("canvas-wrap");
 
-// --- state ---------------------------------------------------------------------------------
+// --- names and messages ----------------------------------------------------------------------
 
-type ToolId = "select" | "point" | "segment" | "line" | "circle" | "arc" | "trim" | "extend";
-interface Tool {
-  id: ToolId;
-  label: string;
-  key: string;
-  hint: string[]; // hint for each click of the tool
+const KIND: Record<string, string> = { point: "Point", line: "Guide line", segment: "Line", circle: "Circle", arc: "Arc" };
+const CNAME: Record<string, string> = {
+  Coincident: "Coincident", PointOn: "On curve", Midpoint: "Midpoint", Horizontal: "Horizontal", Vertical: "Vertical",
+  Parallel: "Parallel", Perpendicular: "Perpendicular", Collinear: "Collinear", Angle: "Angle", Tangent: "Tangent",
+  Concentric: "Concentric", Equal: "Equal", Symmetry: "Symmetric", Distance: "Distance", HorizontalDistance: "Horizontal distance",
+  VerticalDistance: "Vertical distance", Radius: "Radius", Diameter: "Diameter", Fix: "Fixed",
+};
+const FNAME: Record<string, string> = {
+  OffsetFeature: "Offset", MirrorFeature: "Mirror", LinearPatternFeature: "Pattern", CircularPatternFeature: "Circular pattern",
+  FilletFeature: "Fillet", ChamferFeature: "Chamfer",
+};
+const name = (id: number) => `${KIND[model.type(id) ?? ""] ?? "Item"} ${id}`;
+const cname = (c: Constraint) => (c.type === "Distance" && c.b == null ? "Length" : CNAME[c.type] ?? c.type);
+
+function humanize(err: string): string {
+  const e = err.replace(/^\w*(Error|Exception):\s*/, "");
+  const rules: [RegExp, string][] = [
+    [/no fillet of radius/i, "That radius doesn't fit here. Try a smaller one."],
+    [/share exactly one end point|is not an end point/i, "Pick two lines that meet at a corner."],
+    [/chamfer longer/i, "The chamfer is longer than the lines."],
+    [/no curve to extend/i, "There's nothing to extend to in that direction."],
+    [/needs two intersections/i, "A circle needs two crossing curves before it can be trimmed."],
+    [/no common tangent/i, "These circles have no common tangent."],
+    [/no circle is tangent/i, "No circle touches all three."],
+    [/two lines cannot be tangent/i, "Two lines can't be tangent. Use Collinear instead."],
+    [/nothing to (undo|redo)/i, "Nothing to $1."],
+    [/not connected|connection lost/i, "Lost the connection to Julia. Reconnecting…"],
+    [/must be positive/i, "The value must be greater than zero."],
+    [/must be non-negative/i, "The value can't be negative."],
+  ];
+  for (const [re, msg] of rules) {
+    const m = e.match(re);
+    if (m) return msg.replace("$1", m[1] ?? "");
+  }
+  return e.length > 140 ? e.slice(0, 137) + "…" : e;
 }
-const TOOLS: Tool[] = [
-  { id: "select", label: "Select", key: "s", hint: ["Click to select (Shift adds), drag points to move them, double-click a dimension to edit it"] },
-  { id: "point", label: "Point", key: "p", hint: ["Click to place a point"] },
-  { id: "segment", label: "Segment", key: "l", hint: ["Click the start point", "Click the end point (Esc ends the chain)"] },
-  { id: "line", label: "Line", key: "i", hint: ["Click a point of the construction line", "Click to set its direction"] },
-  { id: "circle", label: "Circle", key: "c", hint: ["Click the center", "Click to set the radius"] },
-  { id: "arc", label: "Arc", key: "a", hint: ["Click the center", "Click the start point", "Click the end point (the shorter way round)"] },
-  { id: "trim", label: "Trim", key: "t", hint: ["Click the part of a curve to remove"] },
-  { id: "extend", label: "Extend", key: "e", hint: ["Click near the end of a segment or arc to extend it"] },
-];
 
-let tool: ToolId = "select";
-let draft: (number | XY)[] = []; // clicks of the active drawing tool: point ids or world positions
-let selection: number[] = []; // entity ids in selection order
-let selectedItem: number | null = null; // a constraint or feature id
+let toastTimer = 0;
+function toast(text: string, kind: "info" | "error" = "info", undo = false): void {
+  const el = $("toast");
+  el.className = kind;
+  el.innerHTML = `<span>${escape(text)}</span>${undo ? `<button data-toast="undo">Undo</button>` : ""}`;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => (el.hidden = true), undo ? 7000 : 4000);
+}
+$("toast").addEventListener("click", async (ev) => {
+  if ((ev.target as HTMLElement).dataset.toast === "undo") {
+    $("toast").hidden = true;
+    await run({ op: "undo" });
+  }
+});
+const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+
+// --- state -------------------------------------------------------------------------------------
+
+type DrawTool = "line" | "circle" | "arc" | "point" | "guide" | "trim" | "extend";
+interface Step {
+  prompt: string;
+  filter: (id: number, done: number[][]) => boolean;
+  many?: boolean; // collect any number, then Done
+  optional?: boolean; // Done (or tapping empty space) skips it
+}
+interface Cmd {
+  id: string;
+  label: string;
+  icon: string;
+  tip: string;
+  key?: string;
+  next: (done: number[][]) => Step | null;
+  run: (done: number[][]) => Promise<unknown>;
+  prefill?: (sel: number[]) => number[][] | null;
+}
+
+type Mode = { kind: "select" } | { kind: "draw"; tool: DrawTool } | { kind: "cmd"; cmd: Cmd; done: number[][]; collecting: number[] };
+let mode: Mode = { kind: "select" };
+let draft: (number | XY)[] = []; // clicks of a drawing tool: point ids or positions
+let selection: number[] = [];
+let selectedItem: number | null = null; // constraint or feature
 let hover: number | null = null;
 let hoverItem: number | null = null;
-let mouse: XY = [0, 0]; // screen
-let lastClick: XY | null = null; // world
-let showConstraints = true;
-let message = "";
+let mouse: XY = [0, 0];
+let lastTap: XY = [0, 0]; // screen
+const opts = { grid: true, snap: true, points: true, constraints: true, browser: true, palette: true };
+const open = new Set(["dimensions", "constraints", "features", "selection"]); // expanded sections
 let inspected: { id: number; data: any } | null = null;
 let fitted = false;
 
-// --- commands ------------------------------------------------------------------------------
+if (window.innerWidth < 900) opts.browser = opts.palette = false;
+
+// --- server commands ---------------------------------------------------------------------------
 
 async function run(cmd: Record<string, unknown>): Promise<Answer | null> {
   const a = await conn.request(cmd);
   if (!a.ok) {
-    toast(a.error ?? "error", true);
+    toast(humanize(a.error ?? "Something went wrong."), "error");
     return null;
   }
   model.apply(a);
-  if (a.solve && a.solve.status !== "ok")
-    toast(a.solve.status === "conflict" ? "Conflicting constraints (shown in red); undo or delete one" : "The solver did not converge", true);
-  afterChange();
+  if (a.solve?.status === "conflict") toast("That conflicts with other constraints. The ones in the way are red.", "error", true);
+  else if (a.solve && a.solve.status !== "ok") toast("The sketch couldn't be solved.", "error", true);
+  changed();
   return a;
 }
-
 const constrain = (spec: Record<string, unknown>) => run({ op: "constrain", constraint: spec });
-const feature = (spec: Record<string, unknown>) => run({ op: "feature", feature: spec });
 
 async function loadState(): Promise<void> {
   const a = await conn.request({ op: "state" });
@@ -71,280 +127,88 @@ async function loadState(): Promise<void> {
   model.undo = a.undo ?? 0;
   model.redo = a.redo ?? 0;
   model.solve = null;
-  afterChange();
-  if (!fitted) fit(); // only when the first state arrives, never while drawing
+  if (!fitted) fit();
+  changed();
 }
 
-function afterChange(): void {
+function changed(): void {
   selection = selection.filter((id) => model.entities.has(id));
   draft = draft.filter((d) => typeof d !== "number" || model.entities.has(d));
+  if (mode.kind === "cmd") {
+    mode.done = mode.done.map((p) => p.filter((id) => model.entities.has(id)));
+    mode.collecting = mode.collecting.filter((id) => model.entities.has(id));
+  }
   if (selectedItem != null && !model.constraints.has(selectedItem) && !model.features.has(selectedItem)) selectedItem = null;
   refreshInspector();
   redraw();
+  renderPanels();
 }
 
-// --- drawing tools ------------------------------------------------------------------------
+// --- predicates -------------------------------------------------------------------------------
 
-/** A point id under the cursor or the world position. */
-function ref(s: XY): number | XY {
-  const id = pick(vp, model, s, 8, (e) => e.type === "point");
-  return id ?? vp.toWorld(s);
-}
-const pos = (r: number | XY): XY => (typeof r === "number" ? model.xy(r)! : r);
-const arg = (r: number | XY) => (typeof r === "number" ? r : [r[0], r[1]]);
-const wedge = (a: XY, b: XY) => a[0] * b[1] - a[1] * b[0];
-const sub = (a: XY, b: XY): XY => [a[0] - b[0], a[1] - b[1]];
-
-async function toolClick(s: XY): Promise<void> {
-  const w = vp.toWorld(s);
-  switch (tool) {
-    case "point":
-      await run({ op: "point", x: w[0], y: w[1] });
-      return;
-    case "trim":
-    case "extend": {
-      const id = pick(vp, model, s, 8, (e) => (tool === "trim" ? ["segment", "arc", "circle"] : ["segment", "arc"]).includes(e.type));
-      if (id != null) await run({ op: tool, id, at: w });
-      return;
-    }
-  }
-  draft.push(ref(s));
-  if (tool === "segment" && draft.length === 2) {
-    const [a, b] = draft;
-    if (dist(pos(a), pos(b)) * vp.scale < 3) return void draft.pop();
-    const r = await run({ op: "segment", start: arg(a), end: arg(b) });
-    const seg = r ? model.entities.get(r.result) : undefined;
-    draft = seg ? [seg.end!] : [];
-  } else if (tool === "line" && draft.length === 2) {
-    const [p, q] = draft.map(pos);
-    await run({ op: "line", point: arg(draft[0]), angle: Math.atan2(q[1] - p[1], q[0] - p[0]) });
-    draft = [];
-  } else if (tool === "circle" && draft.length === 2) {
-    const r = dist(pos(draft[0]), pos(draft[1]));
-    if (r * vp.scale >= 3) await run({ op: "circle", center: arg(draft[0]), radius: r });
-    draft = [];
-  } else if (tool === "arc" && draft.length === 3) {
-    const [c, a, b] = draft.map(pos);
-    await run({ op: "arc", center: arg(draft[0]), start: arg(draft[1]), end: arg(draft[2]), ccw: wedge(sub(a, c), sub(b, c)) > 0 });
-    draft = [];
-  }
-  redraw();
-}
-
-function previewSvg(): string {
-  if (draft.length === 0) return "";
-  const m = vp.toWorld(mouse);
-  const S = (p: XY) => vp.toScreen(p);
-  const line = (a: XY, b: XY) => `<path class="preview" d="M${S(a)[0]} ${S(a)[1]}L${S(b)[0]} ${S(b)[1]}"/>`;
-  const circle = (c: XY, r: number) => `<circle class="preview" cx="${S(c)[0]}" cy="${S(c)[1]}" r="${r * vp.scale}"/>`;
-  const p0 = pos(draft[0]);
-  switch (tool) {
-    case "segment":
-    case "line":
-      return line(p0, m);
-    case "circle":
-      return circle(p0, dist(p0, m)) + line(p0, m);
-    case "arc": {
-      if (draft.length === 1) return line(p0, m);
-      const a = pos(draft[1]);
-      const r = dist(p0, a);
-      const t0 = Math.atan2(a[1] - p0[1], a[0] - p0[0]);
-      const t1 = Math.atan2(m[1] - p0[1], m[0] - p0[0]);
-      const sw = ((((t1 - t0 + Math.PI) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)) - Math.PI; // shorter way
-      const n = 48;
-      const pts = Array.from({ length: n + 1 }, (_, k) => S([p0[0] + r * Math.cos(t0 + (sw * k) / n), p0[1] + r * Math.sin(t0 + (sw * k) / n)]));
-      return `<path class="preview" d="M${pts.map((p) => p.join(" ")).join("L")}"/>` + line(p0, a);
-    }
-  }
-  return "";
-}
-
-// --- selection-based actions --------------------------------------------------------------
-
-type Sel = number[];
-const all = (sel: Sel, f: (id: number) => boolean) => sel.length > 0 && sel.every(f);
 const isPt = (id: number) => model.isPoint(id);
 const isLin = (id: number) => model.isLinear(id);
 const isRound = (id: number) => model.isRound(id);
 const isCurve = (id: number) => model.isCurve(id);
 const isSeg = (id: number) => model.type(id) === "segment";
-const isEdge = (id: number) => ["segment", "arc"].includes(model.type(id) ?? "");
+const isEdge = (id: number) => isSeg(id) || model.type(id) === "arc";
 const deg = (r: number) => (r * 180) / Math.PI;
 const rad = (d: number) => (d * Math.PI) / 180;
-const round3 = (x: number) => Math.round(x * 1000) / 1000;
+const used = (done: number[][]) => done.flat();
+const fresh = (id: number, done: number[][]) => !used(done).includes(id);
+const wedge = (a: XY, b: XY) => a[0] * b[1] - a[1] * b[0];
+const nice = (x: number) => {
+  const e = Math.pow(10, Math.floor(Math.log10(Math.max(x, 1e-9))));
+  return [1, 2, 5, 10].map((k) => k * e).reverse().find((s) => s <= x) ?? e;
+};
+const segLength = (id: number) => {
+  const sh = model.entities.get(id)!.shape!;
+  return sh.type === "segment" ? dist(sh.a!, sh.b!) : Math.abs(sh.sweep ?? 2 * Math.PI) * sh.radius!;
+};
 
-function direction(id: number): XY {
-  const e = model.entities.get(id)!;
-  if (e.type === "line") return lineDir(e);
-  return sub(e.shape!.b!, e.shape!.a!);
-}
+// --- floating value box -------------------------------------------------------------------------
 
-function currentDistance(sel: Sel): number {
-  if (sel.length === 1) {
-    const sh = model.entities.get(sel[0])!.shape!;
-    return dist(sh.a!, sh.b!);
-  }
-  const p = model.xy(sel[0])!;
-  if (isPt(sel[1])) return dist(p, model.xy(sel[1])!);
-  const e = model.entities.get(sel[1])!;
-  const a = e.type === "line" ? e.xy! : e.shape!.a!;
-  const d = direction(sel[1]);
-  return Math.abs(wedge(d, sub(p, a))) / Math.hypot(d[0], d[1]);
-}
-
-function currentAngle(sel: Sel): number {
-  let d1: XY, d2: XY;
-  if (sel.length === 3) {
-    const v = model.xy(sel[1])!;
-    d1 = sub(model.xy(sel[0])!, v);
-    d2 = sub(model.xy(sel[2])!, v);
-  } else [d1, d2] = [direction(sel[0]), direction(sel[1])];
-  return deg(Math.atan2(wedge(d1, d2), d1[0] * d2[0] + d1[1] * d2[1]));
-}
-
-interface Action {
+interface Field {
   label: string;
-  title: string;
-  when: (sel: Sel) => boolean;
-  run: (sel: Sel) => Promise<unknown>;
+  value: number;
+  unit?: string;
+  int?: boolean;
 }
+let floatResolve: ((v: number[] | null) => void) | null = null;
 
-const CONSTRAIN: Action[] = [
-  { label: "Coincident", title: "Two points coincide", when: (s) => s.length === 2 && all(s, isPt), run: ([a, b]) => constrain({ type: "Coincident", a, b }) },
-  { label: "On curve", title: "A point lies on a line, circle or arc", when: (s) => s.length === 2 && isPt(s[0]) && isCurve(s[1]), run: ([p, c]) => constrain({ type: "PointOn", p, c }) },
-  { label: "Midpoint", title: "A point is the midpoint of a segment", when: (s) => s.length === 2 && isPt(s[0]) && isSeg(s[1]), run: ([p, l]) => constrain({ type: "Midpoint", p, l }) },
-  { label: "Horizontal", title: "A line, or two points, horizontal", when: (s) => (s.length === 1 && isLin(s[0])) || (s.length === 2 && all(s, isPt)), run: ([a, b]) => constrain({ type: "Horizontal", a, b: b ?? null }) },
-  { label: "Vertical", title: "A line, or two points, vertical", when: (s) => (s.length === 1 && isLin(s[0])) || (s.length === 2 && all(s, isPt)), run: ([a, b]) => constrain({ type: "Vertical", a, b: b ?? null }) },
-  { label: "Parallel", title: "Two lines are parallel (outer product of the directions)", when: (s) => s.length === 2 && all(s, isLin), run: ([a, b]) => constrain({ type: "Parallel", a, b }) },
-  { label: "Perpendicular", title: "Two lines are perpendicular (inner product of the directions)", when: (s) => s.length === 2 && all(s, isLin), run: ([a, b]) => constrain({ type: "Perpendicular", a, b }) },
-  { label: "Collinear", title: "Two lines lie on one line", when: (s) => s.length === 2 && all(s, isLin), run: ([a, b]) => constrain({ type: "Collinear", a, b }) },
-  { label: "Tangent", title: "Two curves touch (Lie inner product of the oriented cycles)", when: (s) => s.length === 2 && all(s, isCurve) && !all(s, isLin), run: ([a, b]) => constrain({ type: "Tangent", a, b }) },
-  { label: "Equal", title: "Equal lengths or radii", when: (s) => s.length === 2 && (all(s, isSeg) || all(s, isRound)), run: ([a, b]) => constrain({ type: "Equal", a, b }) },
-  { label: "Concentric", title: "Two circles or arcs share their center", when: (s) => s.length === 2 && all(s, isRound), run: ([a, b]) => constrain({ type: "Concentric", a, b }) },
-  { label: "Symmetric", title: "Two points are mirror images in a line (PGA reflection); select the line last", when: (s) => s.length === 3 && isPt(s[0]) && isPt(s[1]) && isLin(s[2]), run: ([p, q, axis]) => constrain({ type: "Symmetry", p, q, axis }) },
-  { label: "Fix", title: "Keep the selected entities where they are", when: (s) => s.length > 0, run: async (s) => { for (const e of s) await constrain({ type: "Fix", e }); } },
-  {
-    label: "Distance…", title: "Distance between points, from a point to a line, or the length of a segment",
-    when: (s) => (s.length === 1 && isSeg(s[0])) || (s.length === 2 && isPt(s[0]) && (isPt(s[1]) || isLin(s[1]))),
-    run: async (s) => {
-      const v = await askNumber(`Distance (${model.unit})`, currentDistance(s));
-      if (v != null) await constrain({ type: "Distance", a: s[0], b: s[1] ?? null, d: v });
-    },
-  },
-  {
-    label: "Radius…", title: "Radius of a circle or arc", when: (s) => s.length === 1 && isRound(s[0]),
-    run: async ([c]) => {
-      const v = await askNumber(`Radius (${model.unit})`, model.entities.get(c)!.shape!.radius!);
-      if (v != null) await constrain({ type: "Radius", c, r: v });
-    },
-  },
-  {
-    label: "Angle…", title: "Signed angle between two lines, or at a vertex (select point, vertex, point)",
-    when: (s) => (s.length === 2 && all(s, isLin)) || (s.length === 3 && all(s, isPt)),
-    run: async (s) => {
-      const v = await askNumber("Angle (degrees, counterclockwise)", currentAngle(s));
-      if (v == null) return;
-      await constrain(s.length === 2 ? { type: "Angle", a: s[0], v: null, b: s[1], angle: rad(v) } : { type: "Angle", a: s[0], v: s[1], b: s[2], angle: rad(v) });
-    },
-  },
-];
-
-const near = () => (lastClick ? [lastClick[0], lastClick[1]] : undefined);
-
-const EDIT: Action[] = [
-  {
-    label: "Fillet…", title: "Round the corner between two segments or arcs", when: (s) => s.length === 2 && all(s, isEdge),
-    run: async ([a, b]) => { const r = await askNumber(`Fillet radius (${model.unit})`, 5); if (r != null) await run({ op: "fillet", a, b, radius: r }); },
-  },
-  {
-    label: "Chamfer…", title: "Cut the corner between two segments", when: (s) => s.length === 2 && all(s, isSeg),
-    run: async ([a, b]) => { const d = await askNumber(`Chamfer distance (${model.unit})`, 3); if (d != null) await run({ op: "chamfer", a, b, distance: d }); },
-  },
-  {
-    label: "Mirror", title: "Mirror the selection in the line selected last (PGA reflection, with symmetry constraints)",
-    when: (s) => s.length >= 2 && isLin(s[s.length - 1]), run: (s) => run({ op: "mirror", ids: s.slice(0, -1), axis: s[s.length - 1] }),
-  },
-  {
-    label: "Tangent line", title: "Common tangent of two circles (or a point and a circle), nearest to the last click",
-    when: (s) => s.length === 2 && s.every((id) => isPt(id) || isRound(id)) && s.some(isRound),
-    run: ([a, b]) => run({ op: "tangent_line", a, b, near: near() }),
-  },
-  {
-    label: "Tangent circle", title: "Circle tangent to three curves or through points (Lie sphere Apollonius), nearest to the last click",
-    when: (s) => s.length === 3 && s.every((id) => isPt(id) || isCurve(id)),
-    run: ([a, b, c]) => run({ op: "tangent_circle", a, b, c, near: near() }),
-  },
-  {
-    label: "Construction", title: "Toggle construction geometry", when: (s) => s.length > 0,
-    run: async (s) => { const v = !model.entities.get(s[0])!.construction; for (const id of s) await run({ op: "construction", id, value: v }); },
-  },
-  { label: "Delete", title: "Delete the selection (Del)", when: (s) => s.length > 0 || selectedItem != null, run: () => deleteSelection() },
-];
-
-const FEATURES: Action[] = [
-  {
-    label: "Offset…", title: "Live offset of the selected curves (Laguerre offset in LSG2D)", when: (s) => all(s, isCurve) && !s.some((id) => model.type(id) === "line"),
-    run: async (s) => { const d = await askNumber(`Offset distance (${model.unit}, positive outward)`, 2); if (d != null) await feature({ type: "OffsetFeature", sources: s, distance: d, join: "round" }); },
-  },
-  {
-    label: "Mirror", title: "Live mirror image in the line selected last", when: (s) => s.length >= 2 && isLin(s[s.length - 1]),
-    run: (s) => feature({ type: "MirrorFeature", sources: s.slice(0, -1), axis: s[s.length - 1] }),
-  },
-  {
-    label: "Fillet…", title: "Live, non-destructive fillet", when: (s) => s.length === 2 && all(s, isEdge),
-    run: async ([a, b]) => { const r = await askNumber(`Fillet radius (${model.unit})`, 5); if (r != null) await feature({ type: "FilletFeature", a, b, radius: r }); },
-  },
-  {
-    label: "Linear pattern…", title: "Live linear pattern of the selection", when: (s) => s.length > 0 && s.every((id) => !isPt(id)),
-    run: async (s) => {
-      const v = await ask("Linear pattern", [["Step x", "10"], ["Step y", "0"], ["Count", "3"]]);
-      if (v) await feature({ type: "LinearPatternFeature", sources: s, dx: +v[0], dy: +v[1], n: Math.max(1, Math.round(+v[2])) });
-    },
-  },
-  {
-    label: "Circular pattern…", title: "Live circular pattern around the point selected last", when: (s) => s.length >= 2 && isPt(s[s.length - 1]),
-    run: async (s) => {
-      const v = await ask("Circular pattern", [["Count", "6"], ["Angle (degrees)", "360"]]);
-      if (v) await feature({ type: "CircularPatternFeature", sources: s.slice(0, -1), center: s[s.length - 1], n: Math.max(1, Math.round(+v[0])), angle: rad(+v[1]) });
-    },
-  },
-];
-
-async function deleteSelection(): Promise<void> {
-  if (selectedItem != null) {
-    const op = model.constraints.has(selectedItem) ? "delete_constraint" : "delete_feature";
-    await run({ op, id: selectedItem });
-    selectedItem = null;
-    return;
-  }
-  for (const id of [...selection].reverse()) if (model.entities.has(id)) await run({ op: "delete", id, cascade: true });
-  selection = [];
-  redraw();
-}
-
-// --- dialogs -------------------------------------------------------------------------------
-
-const modal = document.getElementById("modal")!;
-
-function ask(title: string, fields: [string, string][]): Promise<string[] | null> {
+function askAt(title: string, fields: Field[], at: XY = lastTap): Promise<number[] | null> {
+  const el = $("float");
+  floatResolve?.(null);
+  el.innerHTML = `<form><div class="ftitle">${escape(title)}</div>${fields
+    .map((f, i) => `<label><span>${escape(f.label)}</span><input name="f${i}" inputmode="decimal" autocomplete="off" value="${fmtNum(f.value)}"><em>${f.unit ?? ""}</em></label>`)
+    .join("")}<div class="fbuttons"><button type="button" class="cancel" title="Cancel (Esc)">${icon("close", 16)}</button><button type="submit" class="ok" title="OK (Enter)">${icon("check", 16)}</button></div></form>`;
+  el.hidden = false;
+  const r = wrap.getBoundingClientRect();
+  const w = el.offsetWidth;
+  const h = el.offsetHeight;
+  el.style.left = `${Math.max(8, Math.min(r.width - w - 8, at[0] + 16))}px`;
+  el.style.top = `${Math.max(8, Math.min(r.height - h - 8, at[1] + 16))}px`;
+  const form = el.querySelector("form")!;
+  const first = form.querySelector("input")!;
+  first.focus();
+  first.select();
   return new Promise((resolve) => {
-    modal.innerHTML = `<form class="dialog"><h3>${title}</h3>${fields
-      .map(([l, v], i) => `<label>${l}<input name="f${i}" value="${v}" autocomplete="off"></label>`)
-      .join("")}<div class="buttons"><button type="button" class="cancel">Cancel</button><button type="submit">OK</button></div></form>`;
-    modal.hidden = false;
-    const form = modal.querySelector("form")!;
-    const first = form.querySelector("input")!;
-    first.focus();
-    first.select();
-    const done = (v: string[] | null) => {
-      modal.hidden = true;
-      modal.innerHTML = "";
+    floatResolve = resolve;
+    const done = (v: number[] | null) => {
+      el.hidden = true;
+      el.innerHTML = "";
+      floatResolve = null;
       svg.focus();
       resolve(v);
     };
     form.onsubmit = (ev) => {
       ev.preventDefault();
-      done(fields.map((_, i) => (form.elements.namedItem(`f${i}`) as HTMLInputElement).value));
+      const vals = fields.map((f, i) => {
+        const x = Number((form.elements.namedItem(`f${i}`) as HTMLInputElement).value.replace(",", "."));
+        return f.int ? Math.round(x) : x;
+      });
+      if (vals.some((x) => !Number.isFinite(x))) return toast("Please enter a number.", "error");
+      done(vals);
     };
     form.querySelector(".cancel")!.addEventListener("click", () => done(null));
     form.addEventListener("keydown", (ev) => {
@@ -352,31 +216,409 @@ function ask(title: string, fields: [string, string][]): Promise<string[] | null
     });
   });
 }
+const askOne = async (title: string, label: string, value: number, unit = model.unit) => (await askAt(title, [{ label, value, unit }]))?.[0] ?? null;
 
-async function askNumber(title: string, value: number): Promise<number | null> {
-  const v = await ask(title, [["Value", String(round3(value))]]);
-  if (!v) return null;
-  const x = Number(v[0]);
-  if (!Number.isFinite(x)) {
-    toast("Not a number", true);
+// --- commands that pick geometry ---------------------------------------------------------------
+
+const two = (prompt1: string, prompt2: string, f: (id: number) => boolean, g: (id: number, first: number) => boolean = f) =>
+  (done: number[][]): Step | null =>
+    done.length === 0 ? { prompt: prompt1, filter: f } : done.length === 1 ? { prompt: prompt2, filter: (id, d) => fresh(id, d) && g(id, d[0][0]) } : null;
+
+const CONSTRAIN: Cmd[] = [
+  {
+    id: "coincident", label: "Coincident", icon: "coincident", tip: "Join a point to another point or put it on a curve",
+    next: two("Pick a point", "Pick another point or a curve", isPt, (id) => isPt(id) || isCurve(id)),
+    run: ([[p], [q]]) => constrain(isPt(q) ? { type: "Coincident", a: p, b: q } : { type: "PointOn", p, c: q }),
+  },
+  {
+    id: "hv", label: "Horizontal / vertical", icon: "hv", tip: "Make a line horizontal or vertical, whichever is closer",
+    next: (d) => (d.length === 0 ? { prompt: "Pick a line or a point", filter: (id) => isLin(id) || isPt(id) }
+      : d.length === 1 && isPt(d[0][0]) ? { prompt: "Pick a second point", filter: (id, dd) => isPt(id) && fresh(id, dd) } : null),
+    run: ([[a], b]) => {
+      const dir = isPt(a) ? sub(model.xy(b[0])!, model.xy(a)!) : lineOf(model.entities.get(a)!).d;
+      const type = Math.abs(dir[0]) >= Math.abs(dir[1]) ? "Horizontal" : "Vertical";
+      return constrain({ type, a, b: b?.[0] ?? null });
+    },
+  },
+  { id: "parallel", label: "Parallel", icon: "parallel", tip: "Make two lines parallel", next: two("Pick a line", "Pick the second line", isLin), run: ([[a], [b]]) => constrain({ type: "Parallel", a, b }) },
+  { id: "perpendicular", label: "Perpendicular", icon: "perpendicular", tip: "Make two lines meet at a right angle", next: two("Pick a line", "Pick the second line", isLin), run: ([[a], [b]]) => constrain({ type: "Perpendicular", a, b }) },
+  {
+    id: "tangent", label: "Tangent", icon: "tangent", tip: "Make a line and a circle, or two circles, touch smoothly",
+    next: two("Pick a line, circle or arc", "Pick the curve it should touch", isCurve, (id, a) => isCurve(id) && !(isLin(id) && isLin(a))),
+    run: ([[a], [b]]) => constrain({ type: "Tangent", a, b }),
+  },
+  {
+    id: "equal", label: "Equal", icon: "equal", tip: "Give two lines the same length, or two circles the same size",
+    next: two("Pick a line or circle", "Pick the second one", (id) => isSeg(id) || isRound(id), (id, a) => (isSeg(a) ? isSeg(id) : isRound(id))),
+    run: ([[a], [b]]) => constrain({ type: "Equal", a, b }),
+  },
+  { id: "concentric", label: "Concentric", icon: "concentric", tip: "Give two circles or arcs the same center", next: two("Pick a circle or arc", "Pick the second one", isRound), run: ([[a], [b]]) => constrain({ type: "Concentric", a, b }) },
+  { id: "collinear", label: "Collinear", icon: "collinear", tip: "Put two lines on the same line", next: two("Pick a line", "Pick the second line", isLin), run: ([[a], [b]]) => constrain({ type: "Collinear", a, b }) },
+  { id: "midpoint", label: "Midpoint", icon: "midpoint", tip: "Put a point in the middle of a line", next: two("Pick a point", "Pick the line", isPt, (id) => isSeg(id)), run: ([[p], [l]]) => constrain({ type: "Midpoint", p, l }) },
+  {
+    id: "symmetric", label: "Symmetric", icon: "symmetric", tip: "Mirror two points across a line",
+    next: (d) => (d.length === 0 ? { prompt: "Pick a point", filter: isPt } : d.length === 1 ? { prompt: "Pick the second point", filter: (id, dd) => isPt(id) && fresh(id, dd) }
+      : d.length === 2 ? { prompt: "Pick the line of symmetry", filter: isLin } : null),
+    run: ([[p], [q], [axis]]) => constrain({ type: "Symmetry", p, q, axis }),
+  },
+  { id: "fix", label: "Fix", icon: "fix", tip: "Lock something in place", next: (d) => (d.length ? null : { prompt: "Pick what to lock", filter: () => true }), run: ([[e]]) => constrain({ type: "Fix", e }) },
+];
+
+function currentAngle(a: number, b: number): number {
+  const [d1, d2] = [lineOf(model.entities.get(a)!).d, lineOf(model.entities.get(b)!).d];
+  return deg(Math.atan2(wedge(d1, d2), d1[0] * d2[0] + d1[1] * d2[1]));
+}
+
+const DIMENSION: Cmd = {
+  id: "dimension", label: "Dimension", icon: "dimension", key: "d", tip: "Set a length, distance, radius or angle",
+  next: (d) => {
+    if (d.length === 0) return { prompt: "Pick a line, circle, arc or point", filter: (id) => isCurve(id) || isPt(id) };
+    const a = d[0][0];
+    if (d.length === 1) {
+      if (isPt(a)) return { prompt: "Pick a second point or a line", filter: (id, dd) => fresh(id, dd) && (isPt(id) || isLin(id)) };
+      if (isLin(a))
+        return model.type(a) === "segment"
+          ? { prompt: "Pick another line for an angle, or tap empty space for the length", filter: (id, dd) => fresh(id, dd) && (isLin(id) || isPt(id)), optional: true }
+          : { prompt: "Pick another line or a point", filter: (id, dd) => fresh(id, dd) && (isLin(id) || isPt(id)) };
+    }
     return null;
+  },
+  run: async ([[a], b]) => {
+    const c = b?.[0];
+    if (c == null) {
+      if (isRound(a)) {
+        const r = await askOne("Radius", "Radius", model.entities.get(a)!.shape!.radius!);
+        return r != null && constrain({ type: "Radius", c: a, r });
+      }
+      const L = await askOne("Length", "Length", segLength(a));
+      return L != null && constrain({ type: "Distance", a, b: null, d: L });
+    }
+    const [p, q] = isPt(a) ? [a, c] : [c, a]; // point first
+    if (isLin(a) && isLin(c)) {
+      const v = await askAt("Angle", [{ label: "Angle", value: currentAngle(a, c), unit: "°" }]);
+      return v && constrain({ type: "Angle", a, v: null, b: c, angle: rad(v[0]) });
+    }
+    let d0: number;
+    if (isPt(q)) d0 = dist(model.xy(p)!, model.xy(q)!);
+    else {
+      const l = lineOf(model.entities.get(q)!);
+      d0 = Math.abs(wedge(l.d, sub(model.xy(p)!, l.p)));
+    }
+    const d = await askOne("Distance", "Distance", d0);
+    return d != null && constrain({ type: "Distance", a: p, b: q, d });
+  },
+};
+
+const many = (prompt: string, filter: (id: number) => boolean): Step => ({ prompt: `${prompt}, then press Done`, filter, many: true });
+
+const MODIFY: Cmd[] = [
+  {
+    id: "fillet", label: "Fillet", icon: "fillet", tip: "Round a corner",
+    next: two("Pick the first line at the corner", "Pick the second line", isEdge),
+    run: async ([[a], [b]]) => {
+      const r = await askOne("Fillet", "Radius", nice(Math.min(segLength(a), segLength(b)) / 4));
+      return r != null && run({ op: "fillet", a, b, radius: r });
+    },
+  },
+  {
+    id: "chamfer", label: "Chamfer", icon: "chamfer", tip: "Cut a corner at an angle",
+    next: two("Pick the first line at the corner", "Pick the second line", isSeg),
+    run: async ([[a], [b]]) => {
+      const d = await askOne("Chamfer", "Distance", nice(Math.min(segLength(a), segLength(b)) / 4));
+      return d != null && run({ op: "chamfer", a, b, distance: d });
+    },
+  },
+  {
+    id: "offset", label: "Offset", icon: "offset", key: "o", tip: "Draw a parallel copy at a set distance. It follows the original.",
+    next: (d) => (d.length ? null : many("Pick the curves to offset", (id) => isCurve(id) && model.type(id) !== "line")),
+    run: async ([ids]) => {
+      const d = await askOne("Offset", "Distance", 2);
+      return d != null && run({ op: "feature", feature: { type: "OffsetFeature", sources: ids, distance: d, join: "round" } });
+    },
+  },
+  {
+    id: "mirror", label: "Mirror", icon: "mirror", key: "m", tip: "Mirror geometry across a line. The copy stays symmetric.",
+    next: (d) => (d.length === 0 ? many("Pick what to mirror", () => true) : d.length === 1 ? { prompt: "Pick the mirror line", filter: isLin } : null),
+    run: ([ids, [axis]]) => run({ op: "mirror", ids: ids.filter((i) => i !== axis), axis }),
+    prefill: (sel) => (sel.length >= 2 && isLin(sel[sel.length - 1]) ? [sel.slice(0, -1), [sel[sel.length - 1]]] : null),
+  },
+  {
+    id: "rpattern", label: "Pattern", icon: "rpattern", tip: "Repeat geometry in a row. The copies follow the original.",
+    next: (d) => (d.length ? null : many("Pick what to repeat", (id) => !isPt(id))),
+    run: async ([ids]) => {
+      const v = await askAt("Pattern", [{ label: "Copies", value: 3, int: true }, { label: "Spacing x", value: 10, unit: model.unit }, { label: "Spacing y", value: 0, unit: model.unit }]);
+      return v && run({ op: "feature", feature: { type: "LinearPatternFeature", sources: ids, dx: v[1], dy: v[2], n: Math.max(1, v[0]) } });
+    },
+  },
+  {
+    id: "cpattern", label: "Circular", icon: "cpattern", tip: "Repeat geometry around a center point. The copies follow the original.",
+    next: (d) => (d.length === 0 ? many("Pick what to repeat", (id) => !isPt(id)) : d.length === 1 ? { prompt: "Pick the center point", filter: isPt } : null),
+    run: async ([ids, [c]]) => {
+      const v = await askAt("Circular pattern", [{ label: "Copies", value: 6, int: true }, { label: "Angle", value: 360, unit: "°" }]);
+      return v && run({ op: "feature", feature: { type: "CircularPatternFeature", sources: ids, center: c, n: Math.max(1, v[0]), angle: rad(v[1]) } });
+    },
+  },
+  {
+    id: "construction", label: "Construction", icon: "construction", key: "x", tip: "Turn geometry into dashed helper geometry, or back",
+    next: (d) => (d.length ? null : many("Pick the geometry", () => true)),
+    run: async ([ids]) => {
+      const v = !model.entities.get(ids[0])!.construction;
+      for (const id of ids) await run({ op: "construction", id, value: v });
+    },
+  },
+];
+
+const CREATE_PICK: Cmd[] = [
+  {
+    id: "tline", label: "Tangent line", icon: "tline", tip: "A line touching two circles",
+    next: two("Pick a circle or point", "Pick the second circle or point", (id) => isRound(id) || isPt(id), (id, a) => (isRound(id) || isPt(id)) && (isRound(id) || isRound(a))),
+    run: ([[a], [b]]) => run({ op: "tangent_line", a, b, near: vp.toWorld(lastTap) }),
+  },
+  {
+    id: "tcircle", label: "Tangent circle", icon: "tcircle", tip: "A circle touching three curves or points. The one nearest your last tap is used.",
+    next: (d) => (d.length < 3 ? { prompt: ["Pick the first curve or point", "Pick the second", "Pick the third"][d.length], filter: (id, dd) => fresh(id, dd) && (isCurve(id) || isPt(id)) } : null),
+    run: ([[a], [b], [c]]) => run({ op: "tangent_circle", a, b, c, near: vp.toWorld(lastTap) }),
+  },
+];
+
+const ALL_CMDS = [...CONSTRAIN, DIMENSION, ...MODIFY, ...CREATE_PICK];
+
+interface DrawDef {
+  id: DrawTool;
+  label: string;
+  icon: string;
+  key: string;
+  tip: string;
+  prompts: string[];
+}
+const DRAW: DrawDef[] = [
+  { id: "line", label: "Line", icon: "line", key: "l", tip: "Draw connected lines", prompts: ["Pick the start point", "Pick the next point. Press Esc or tap Done to stop."] },
+  { id: "circle", label: "Circle", icon: "circle", key: "c", tip: "Draw a circle from its center", prompts: ["Pick the center", "Pick a point on the circle"] },
+  { id: "arc", label: "Arc", icon: "arc", key: "a", tip: "Draw an arc from its center", prompts: ["Pick the center", "Pick where the arc starts", "Pick where it ends"] },
+  { id: "point", label: "Point", icon: "point", key: "p", tip: "Place a point", prompts: ["Pick where to place the point"] },
+  { id: "guide", label: "Guide line", icon: "cline", key: "g", tip: "An endless dashed line to line things up", prompts: ["Pick a point on the line", "Pick its direction"] },
+  { id: "trim", label: "Trim", icon: "trim", key: "t", tip: "Cut away part of a curve up to where it crosses others", prompts: ["Tap the part you want to remove"] },
+  { id: "extend", label: "Extend", icon: "extend", key: "e", tip: "Lengthen a line or arc to the next curve", prompts: ["Tap near the end you want to extend"] },
+];
+
+// --- the command engine -------------------------------------------------------------------------
+
+function step(): Step | null {
+  return mode.kind === "cmd" ? mode.cmd.next(mode.done) : null;
+}
+
+function startCmd(cmd: Cmd): void {
+  draft = [];
+  const sel = [...selection];
+  selection = [];
+  selectedItem = null;
+  const m: Mode = { kind: "cmd", cmd, done: [], collecting: [] };
+  mode = m;
+  const pre = cmd.prefill?.(sel);
+  if (pre) m.done = pre;
+  else {
+    let rest = [...sel];
+    for (let s = step(); s && rest.length; s = step()) {
+      if (s.many) {
+        const take = rest.filter((id) => s!.filter(id, m.done));
+        if (!take.length) break;
+        m.done.push(take);
+        rest = rest.filter((id) => !take.includes(id));
+      } else {
+        const i = rest.findIndex((id) => s!.filter(id, m.done));
+        if (i < 0) break;
+        m.done.push([rest[i]]);
+        rest.splice(i, 1);
+      }
+    }
+    if (sel.length && step()?.optional) m.done.push([]);
   }
-  return x;
+  if (sel.length && !step()) void finishCmd();
+  else changed();
 }
 
-let toastTimer = 0;
-function toast(text: string, error = false): void {
-  const el = document.getElementById("toast")!;
-  el.textContent = text;
-  el.className = error ? "error" : "";
-  el.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => (el.hidden = true), 4000);
+async function finishCmd(): Promise<void> {
+  if (mode.kind !== "cmd") return;
+  const { cmd, done } = mode;
+  mode = { kind: "cmd", cmd, done: [], collecting: [] }; // ready for the next use
+  changed();
+  await cmd.run(done);
+  changed();
 }
 
-// --- dimensions ------------------------------------------------------------------------------
+function pickFor(id: number): void {
+  if (mode.kind !== "cmd") return;
+  const s = step();
+  if (!s) return;
+  if (s.many) {
+    mode.collecting = mode.collecting.includes(id) ? mode.collecting.filter((x) => x !== id) : [...mode.collecting, id];
+    return changed();
+  }
+  mode.done.push([id]);
+  if (!step()) void finishCmd();
+  else changed();
+}
 
-function dimensionValue(c: Constraint): number | null {
+function doneStep(): void {
+  if (mode.kind === "cmd") {
+    const s = step();
+    if (s?.many && mode.collecting.length) {
+      mode.done.push(mode.collecting);
+      mode.collecting = [];
+    } else if (s?.optional) mode.done.push([]);
+    else return;
+    if (!step()) void finishCmd();
+    else changed();
+  } else if (mode.kind === "draw") {
+    draft = [];
+    changed();
+  }
+}
+
+function setMode(m: Mode): void {
+  mode = m;
+  draft = [];
+  if (m.kind !== "select") selectedItem = null;
+  changed();
+}
+const toSelect = () => setMode({ kind: "select" });
+const activeIds = (): number[] => (mode.kind === "cmd" ? [...mode.done.flat(), ...mode.collecting] : selection);
+
+// --- drawing tools ------------------------------------------------------------------------------
+
+function snapped(s: XY): XY {
+  const w = vp.toWorld(s);
+  if (!opts.snap || !opts.grid) return w;
+  const g = vp.gridStep();
+  return [Math.round(w[0] / g) * g, Math.round(w[1] / g) * g];
+}
+function ref(s: XY, tol: number): number | XY {
+  return pick(vp, model, s, tol, (e) => e.type === "point") ?? snapped(s);
+}
+
+// Nearly horizontal or vertical lines snap straight, as in Fusion and FreeCAD.
+function axisSnap(from: XY, to: XY): { p: XY; axis: "Horizontal" | "Vertical" | null } {
+  const d = sub(to, from);
+  const ang = Math.abs(Math.atan2(d[1], d[0]));
+  const tol = rad(4);
+  if (Math.min(ang, Math.PI - ang) < tol) return { p: [to[0], from[1]], axis: "Horizontal" };
+  if (Math.abs(ang - Math.PI / 2) < tol) return { p: [from[0], to[1]], axis: "Vertical" };
+  return { p: to, axis: null };
+}
+const pos = (r: number | XY): XY => (typeof r === "number" ? model.xy(r)! : r);
+const arg = (r: number | XY) => (typeof r === "number" ? r : [r[0], r[1]]);
+
+async function drawTap(tool: DrawTool, s: XY, tol: number): Promise<void> {
+  if (tool === "point") {
+    const w = snapped(s);
+    await run({ op: "point", x: w[0], y: w[1] });
+    return;
+  }
+  if (tool === "trim" || tool === "extend") {
+    const id = pick(vp, model, s, tol, (e) => (tool === "trim" ? ["segment", "arc", "circle"] : ["segment", "arc"]).includes(e.type));
+    if (id == null) return toast(tool === "trim" ? "Tap right on the curve you want to cut." : "Tap right on a line or arc.");
+    await run({ op: tool, id, at: vp.toWorld(s) });
+    return;
+  }
+  draft.push(ref(s, tol));
+  if (tool === "line" && draft.length === 2) {
+    const a = draft[0];
+    let b = draft[1];
+    const snap = axisSnap(pos(a), pos(b));
+    if (typeof b !== "number") b = snap.p;
+    if (dist(pos(a), pos(b)) * vp.scale < 3) return void draft.pop();
+    const r = await run({ op: "segment", start: arg(a), end: arg(b) });
+    const seg = r ? model.entities.get(r.result) : undefined;
+    draft = seg ? [seg.end!] : [];
+    if (seg && snap.axis && dist(axisSnap(pos(a), pos(b)).p, pos(b)) < 1e-9) await constrain({ type: snap.axis, a: seg.id, b: null });
+  } else if (tool === "guide" && draft.length === 2) {
+    const [p, q] = draft.map(pos);
+    const d0 = draft[0];
+    draft = [];
+    await run({ op: "line", point: arg(d0), angle: Math.atan2(q[1] - p[1], q[0] - p[0]) });
+  } else if (tool === "circle" && draft.length === 2) {
+    const r = dist(pos(draft[0]), pos(draft[1]));
+    const c = draft[0];
+    draft = [];
+    if (r * vp.scale >= 3) await run({ op: "circle", center: arg(c), radius: r });
+  } else if (tool === "arc" && draft.length === 3) {
+    const [c, a, b] = draft.map(pos);
+    const d = draft;
+    draft = [];
+    await run({ op: "arc", center: arg(d[0]), start: arg(d[1]), end: arg(d[2]), ccw: wedge(sub(a, c), sub(b, c)) > 0 });
+  }
+  redraw();
+  renderPrompt();
+}
+
+function previewSvg(): string {
+  if (mode.kind !== "draw" || draft.length === 0) return "";
+  const m = snapped(mouse);
+  const S = (p: XY) => vp.toScreen(p);
+  const seg = (a: XY, b: XY) => `<path class="preview" d="M${S(a).join(" ")}L${S(b).join(" ")}"/>`;
+  const p0 = pos(draft[0]);
+  switch (mode.tool) {
+    case "line": {
+      const { p, axis } = axisSnap(p0, m);
+      return seg(p0, p) + `<text class="preview-label" x="${S(p)[0] + 12}" y="${S(p)[1] - 10}">${fmtNum(dist(p0, p))} ${model.unit}${axis ? ` · ${axis === "Horizontal" ? "H" : "V"}` : ""}</text>`;
+    }
+    case "guide":
+      return seg(p0, m) + `<text class="preview-label" x="${S(m)[0] + 12}" y="${S(m)[1] - 10}">${fmtNum(deg(Math.atan2(m[1] - p0[1], m[0] - p0[0])))}°</text>`;
+    case "circle":
+      return `<circle class="preview" cx="${S(p0)[0]}" cy="${S(p0)[1]}" r="${dist(p0, m) * vp.scale}"/>` + seg(p0, m) +
+        `<text class="preview-label" x="${S(m)[0] + 12}" y="${S(m)[1] - 10}">R${fmtNum(dist(p0, m))}</text>`;
+    case "arc": {
+      if (draft.length === 1) return seg(p0, m);
+      const a = pos(draft[1]);
+      const r = dist(p0, a);
+      const t0 = Math.atan2(a[1] - p0[1], a[0] - p0[0]);
+      const t1 = Math.atan2(m[1] - p0[1], m[0] - p0[0]);
+      const sw = ((((t1 - t0 + Math.PI) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)) - Math.PI;
+      const pts = Array.from({ length: 49 }, (_, k) => S([p0[0] + r * Math.cos(t0 + (sw * k) / 48), p0[1] + r * Math.sin(t0 + (sw * k) / 48)]));
+      return `<path class="preview" d="M${pts.map((p) => p.join(" ")).join("L")}"/>` + seg(p0, a);
+    }
+  }
+  return "";
+}
+
+// --- taps ----------------------------------------------------------------------------------------
+
+async function onTap(s: XY, target: Element | null, touch: boolean): Promise<void> {
+  const tol = touch ? 18 : 9;
+  lastTap = s;
+  if (mode.kind === "draw") return drawTap(mode.tool, s, tol);
+  if (mode.kind === "cmd") {
+    const st = step();
+    if (!st) return;
+    const d = mode.done;
+    const id = pick(vp, model, s, tol, (e) => st.filter(e.id, d));
+    if (id != null) return pickFor(id);
+    if (st.optional) return doneStep();
+    if (pick(vp, model, s, tol) != null) toast(st.prompt.replace(/, then press Done$/, "") + ".");
+    return;
+  }
+  // select mode: entities first, then dimensions and badges, then features
+  const id = pick(vp, model, s, tol);
+  const item = (target?.closest?.("[data-constraint]") as HTMLElement | null)?.dataset.constraint;
+  if (id == null && item) {
+    selection = [];
+    selectedItem = +item;
+    changed();
+    const c = model.constraints.get(+item);
+    if (c && DIMENSIONS.has(c.type)) await editDimension(c.id, s);
+    return;
+  }
+  if (id == null) {
+    selectedItem = pickFeature(vp, model, s, tol);
+    selection = [];
+    return changed();
+  }
+  selectedItem = null;
+  selection = selection.includes(id) ? selection.filter((x) => x !== id) : [...selection, id];
+  changed();
+}
+
+function dimValue(c: Constraint): number | null {
   switch (c.type) {
     case "Distance": case "HorizontalDistance": case "VerticalDistance": case "Diameter": return c.d as number;
     case "Radius": return c.r as number;
@@ -385,414 +627,614 @@ function dimensionValue(c: Constraint): number | null {
   return null;
 }
 
-async function editDimension(id: number): Promise<void> {
+async function editDimension(id: number, at: XY = lastTap): Promise<void> {
   const c = model.constraints.get(id);
-  const v = c ? dimensionValue(c) : null;
-  if (c == null || v == null) return;
-  const x = await askNumber(c.type === "Angle" ? "Angle (degrees)" : `${c.type} (${model.unit})`, v);
-  if (x != null) await run({ op: "set_value", id, value: c.type === "Angle" ? rad(x) : x });
+  const v = c ? dimValue(c) : null;
+  if (!c || v == null) return;
+  const ang = c.type === "Angle";
+  const x = await askAt(cname(c), [{ label: cname(c), value: v, unit: ang ? "°" : model.unit }], at);
+  if (x) await run({ op: "set_value", id, value: ang ? rad(x[0]) : x[0] });
 }
 
-// --- inspector -------------------------------------------------------------------------------
+async function deleteSelection(): Promise<void> {
+  if (selectedItem != null) {
+    const id = selectedItem;
+    selectedItem = null;
+    await run({ op: model.constraints.has(id) ? "delete_constraint" : "delete_feature", id });
+    return;
+  }
+  const ids = [...selection].reverse();
+  selection = [];
+  for (const id of ids) if (model.entities.has(id)) await run({ op: "delete", id, cascade: true });
+  changed();
+}
 
-const inspectTarget = () => (selection.length === 1 && selectedItem == null ? selection[0] : selection.length === 0 ? selectedItem : null);
+// --- inspector ----------------------------------------------------------------------------------
+
+const inspectTarget = () => (mode.kind === "select" ? (selection.length === 1 && selectedItem == null ? selection[0] : selection.length === 0 ? selectedItem : null) : null);
 let inspectSeq = 0;
-
 async function refreshInspector(): Promise<void> {
   const id = inspectTarget();
   const seq = ++inspectSeq;
-  if (id == null) {
-    if (inspected) (inspected = null), renderPanel();
-    return;
-  }
+  if (id == null || !open.has("ga")) return void (inspected = null);
   const a = await conn.request({ op: "inspect", id });
-  if (seq !== inspectSeq || inspectTarget() !== id) return; // a newer request or selection superseded this one
+  if (seq !== inspectSeq || inspectTarget() !== id) return;
   inspected = a.ok ? { id, data: a.result } : null;
-  renderPanel();
+  renderPalette();
 }
 
-// --- panel and toolbar ----------------------------------------------------------------------
+// --- panels ---------------------------------------------------------------------------------------
 
-const name = (id: number) => `${model.type(id) ?? "?"} ${id}`;
-const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
-
-function actionButtons(group: string, actions: Action[]): string {
-  return actions
-    .map((a, i) => `<button data-action="${group}:${i}" title="${escape(a.title)}" ${a.when(selection) ? "" : "disabled"}>${a.label}</button>`)
-    .join("");
+function section(key: string, title: string, body: string, count?: number): string {
+  return `<details data-key="${key}" ${open.has(key) ? "open" : ""}><summary>${title}${count != null ? `<span class="count">${count}</span>` : ""}</summary><div class="sbody">${body}</div></details>`;
 }
 
-function renderPanel(): void {
-  const dof = model.dof;
-  const conflict = model.solve?.status === "conflict";
-  const badge = conflict
-    ? `<span class="badge over">Conflict</span>`
-    : dof === 0
-      ? `<span class="badge full">Fully constrained</span>`
-      : dof != null
-        ? `<span class="badge under">${dof} degree${dof === 1 ? "" : "s"} of freedom</span>`
-        : "";
-  const sel = selection.length
-    ? selection.map((id) => `<span class="chip">${name(id)}</span>`).join("")
-    : selectedItem != null
-      ? `<span class="chip">${model.constraints.get(selectedItem)?.type ?? model.features.get(selectedItem)?.type} ${selectedItem}</span>`
-      : `<span class="muted">Nothing selected. Click entities to select them; the order matters for some actions.</span>`;
-  const list = (selection.length ? model.constraintsOn(selection) : [...model.constraints.values()]).slice(0, 200);
-  const rows = list
-    .map((c) => {
-      const v = dimensionValue(c);
-      const cls = [model.solve?.conflicting.includes(c.id) ? "conflict" : "", selectedItem === c.id ? "selected" : ""].join(" ");
-      return `<li class="${cls}" data-constraint="${c.id}"><span class="ctype">${c.type}</span><span class="crefs">${model.refs(c).map(name).join(", ")}</span>${v != null ? `<button class="value" data-edit="${c.id}" title="Edit">${round3(v)}${c.type === "Angle" ? "°" : ""}</button>` : ""}<button class="del" data-delete="${c.id}" title="Delete constraint">×</button></li>`;
-    })
-    .join("");
-  const feats = [...model.features.values()]
-    .map((f) => `<li class="${selectedItem === f.id ? "selected" : ""} ${f.shapes ? "" : "conflict"}" data-feature="${f.id}"><span class="ctype">${f.type.replace("Feature", "")}</span><span class="crefs">${f.shapes ? `${f.shapes.length} shapes` : "cannot be computed"}</span><button class="del" data-delete-feature="${f.id}" title="Delete feature">×</button></li>`)
-    .join("");
-  let insp = "";
+function renderBrowser(): void {
+  const el = $("browser");
+  el.hidden = !opts.browser;
+  if (!opts.browser) return;
+  const ents = [...model.entities.values()].filter((e) => e.type !== "point" || isLonePoint(e)).sort((a, b) => a.id - b.id);
+  const geo = ents.map((e) => row(e.id, `${KIND[e.type]} ${e.id}`, iconFor(e), "entity", selection.includes(e.id), e.construction ? "construction" : "")).join("");
+  const cs = [...model.constraints.values()].sort((a, b) => a.id - b.id);
+  const plain = cs.filter((c) => !DIMENSIONS.has(c.type));
+  const dims = cs.filter((c) => DIMENSIONS.has(c.type));
+  const conflict = new Set(model.solve?.conflicting ?? []);
+  const crow = (c: Constraint) => row(c.id, `${cname(c)} <span class="muted">${model.refs(c).map(name).join(", ")}</span>`, GLYPH[c.type] ?? "dimension", "constraint", selectedItem === c.id, conflict.has(c.id) ? "conflict" : "", true);
+  const drow = (c: Constraint) => {
+    const v = dimValue(c)!;
+    return `<li class="${selectedItem === c.id ? "selected" : ""} ${conflict.has(c.id) ? "conflict" : ""}" data-constraint="${c.id}">${icon(GLYPH[c.type] ?? "dimension", 16)}<span class="label">${cname(c)}</span>` +
+      `<input class="dimval" data-dim="${c.id}" inputmode="decimal" value="${fmtNum(v)}"><em>${c.type === "Angle" ? "°" : model.unit}</em><button class="del" data-del="${c.id}" title="Remove">${icon("close", 14)}</button></li>`;
+  };
+  const feats = [...model.features.values()].map((f) =>
+    row(f.id, `${FNAME[f.type] ?? f.type}${f.shapes ? "" : ` <span class="warn">can't be built</span>`}`, f.type === "OffsetFeature" ? "offset" : f.type === "MirrorFeature" ? "mirror" : f.type === "CircularPatternFeature" ? "cpattern" : "rpattern", "feature", selectedItem === f.id, "", true)).join("");
+  el.innerHTML = `<div class="ptitle">Sketch <span class="muted">${model.unit}</span></div>` +
+    section("geometry", "Geometry", ents.length ? `<ul>${geo}</ul>` : `<p class="muted">Nothing drawn yet.</p>`, ents.length) +
+    section("dimensions", "Dimensions", dims.length ? `<ul>${dims.map(drow).join("")}</ul>` : `<p class="muted">Use Dimension to set sizes.</p>`, dims.length) +
+    section("constraints", "Constraints", plain.length ? `<ul>${plain.map(crow).join("")}</ul>` : `<p class="muted">None yet.</p>`, plain.length) +
+    (feats ? section("features", "Offsets and patterns", `<ul>${feats}</ul>`, model.features.size) : "");
+}
+
+// points that are not the end or center of a curve
+function isLonePoint(e: Entity): boolean {
+  return ![...model.entities.values()].some((x) => x.start === e.id || x.end === e.id || x.center === e.id || x.point === e.id);
+}
+function isHelperPoint(e: Entity): boolean {
+  return e.construction && [...model.entities.values()].some((x) => x.center === e.id);
+}
+function iconFor(e: Entity): string {
+  return { point: "point", line: "cline", segment: "line", circle: "circle", arc: "arc" }[e.type];
+}
+function row(id: number, label: string, ic: string, kind: string, sel: boolean, cls: string, del = false): string {
+  return `<li class="${sel ? "selected" : ""} ${cls}" data-${kind}="${id}">${icon(ic, 16)}<span class="label">${label}</span>${del ? `<button class="del" data-del="${id}" title="Remove">${icon("close", 14)}</button>` : ""}</li>`;
+}
+
+function statusCard(): string {
+  if (model.entities.size === 0) return `<div class="status empty">Empty sketch<small>Pick a tool from Create to start drawing.</small></div>`;
+  if (model.solve?.status === "conflict") return `<div class="status over">Conflicting constraints<small>Remove or undo the ones shown in red.</small></div>`;
+  const d = model.dof;
+  if (d === 0) return `<div class="status full">Fully constrained<small>Every size and position is defined.</small></div>`;
+  return `<div class="status under">${d ?? "?"} degree${d === 1 ? "" : "s"} of freedom left<small>Blue geometry can still move. Add dimensions or constraints to fix it.</small></div>`;
+}
+
+function measure(id: number): string {
+  const e = model.entities.get(id);
+  if (!e) return "";
+  const u = model.unit;
+  if (e.type === "point") return `${fmtNum(e.xy![0])}, ${fmtNum(e.xy![1])} ${u}`;
+  if (e.type === "segment") return `${fmtNum(segLength(id))} ${u} long`;
+  if (e.type === "circle") return `radius ${fmtNum(e.shape!.radius!)} ${u}`;
+  if (e.type === "arc") return `radius ${fmtNum(e.shape!.radius!)} ${u}, ${fmtNum(Math.abs(deg(e.shape!.sweep!)))}°`;
+  return `at ${fmtNum(deg(e.angle!))}°`;
+}
+
+function renderPalette(): void {
+  const el = $("palette");
+  el.hidden = !opts.palette;
+  if (!opts.palette) return;
+  const toggle = (key: keyof typeof opts, label: string) => `<label class="switch"><input type="checkbox" data-opt="${key}" ${opts[key] ? "checked" : ""}><span>${label}</span></label>`;
+  let sel: string;
+  if (selection.length) {
+    sel = `<ul>${selection.map((id) => `<li data-entity="${id}">${icon(iconFor(model.entities.get(id)!), 16)}<span class="label">${name(id)} <span class="muted">${measure(id)}</span></span></li>`).join("")}</ul>` +
+      `<div class="row"><button data-act="delete">${icon("trash", 16)} Delete</button><button data-act="clear">Clear</button></div>`;
+  } else if (selectedItem != null) {
+    const c = model.constraints.get(selectedItem);
+    const f = model.features.get(selectedItem);
+    const label = c ? `${cname(c)} <span class="muted">${model.refs(c).map(name).join(", ")}</span>` : f ? FNAME[f.type] ?? f.type : "";
+    sel = `<p>${label}</p><div class="row">${c && DIMENSIONS.has(c.type) ? `<button data-act="edit">Edit value</button>` : ""}<button data-act="delete">${icon("trash", 16)} Remove</button></div>`;
+  } else sel = `<p class="muted">Tap geometry to select it. Tap again to deselect.</p>`;
+  let ga = `<p class="muted">Select one item to see it in geometric algebra.</p>`;
   if (inspected && inspected.id === inspectTarget()) {
     const d = inspected.data;
-    insp = d.kind === "entity"
-      ? d.representations.map((r: any) => `<div class="rep"><div class="model">${r.model} <span class="muted">${r.algebra}</span></div><code>${escape(r.object)}</code><code class="mv">${escape(r.multivector)}</code></div>`).join("")
-      : d.kind === "constraint"
-        ? `<div class="rep"><div class="model">${d.type}</div><code>${escape(d.formula)}</code><div class="muted">residual ${d.residual.map((x: number) => x.toExponential(2)).join(", ")}</div></div>`
-        : `<div class="rep"><div class="model">${d.type}</div><div class="muted">from ${d.sources.map(name).join(", ")}</div></div>`;
+    const MODEL: Record<string, string> = { PGA2D: "Projective (PGA)", CGA2D: "Conformal (CGA)", LSG2D: "Lie sphere (LSG)" };
+    if (d.kind === "entity")
+      ga = d.representations.map((r: any) => `<div class="rep"><div class="rname">${MODEL[r.model] ?? r.model} <span class="muted">${r.algebra}</span></div><code>${escape(r.multivector)}</code></div>`).join("");
+    else if (d.kind === "constraint")
+      ga = `<div class="rep"><div class="rname">Equation</div><code>${escape(d.formula)}</code><div class="muted">error ${d.residual.map((x: number) => x.toExponential(1)).join(", ")}</div></div>`;
+    else ga = `<p class="muted">Built from ${d.sources.map(name).join(", ")}. It updates when they change.</p>`;
   }
-  panel.innerHTML = `
-    <section><h2>Sketch <span class="muted">${model.unit}</span></h2>${badge}</section>
-    <section><h2>Selection</h2><div class="chips">${sel}</div></section>
-    <section><h2>Constrain</h2><div class="buttons">${actionButtons("c", CONSTRAIN)}</div></section>
-    <section><h2>Edit</h2><div class="buttons">${actionButtons("e", EDIT)}</div></section>
-    <section><h2>Live features</h2><div class="buttons">${actionButtons("f", FEATURES)}</div></section>
-    <section><h2>Constraints ${selection.length ? "on selection" : ""} <span class="muted">${list.length}</span></h2><ul class="list">${rows || `<li class="muted">none</li>`}</ul></section>
-    ${feats ? `<section><h2>Features</h2><ul class="list">${feats}</ul></section>` : ""}
-    ${insp ? `<section><h2>Geometric algebra</h2>${insp}</section>` : ""}`;
+  el.innerHTML = statusCard() +
+    section("selection", "Selection", sel, selection.length || undefined) +
+    section("display", "Display", toggle("grid", "Grid") + toggle("snap", "Snap to grid") + toggle("points", "Points") + toggle("constraints", "Constraint icons")) +
+    section("ga", "Geometric algebra", ga) +
+    section("help", "Navigation", `<p>Drag empty space to pan. Pinch, scroll with ctrl or use the mouse wheel to zoom. Two-finger scroll on a trackpad pans.</p><p>Tap geometry to select it, then pick a tool. Or pick a tool first and follow the prompt.</p>`);
 }
 
-panel.addEventListener("click", async (ev) => {
-  const t = ev.target as HTMLElement;
-  const btn = t.closest("button");
-  if (btn?.dataset.action) {
-    const [g, i] = btn.dataset.action.split(":");
-    const act = { c: CONSTRAIN, e: EDIT, f: FEATURES }[g as "c" | "e" | "f"][+i];
-    await act.run([...selection]);
+function renderPanels(): void {
+  renderBrowser();
+  renderPalette();
+  renderRibbonState();
+  renderPrompt();
+}
+
+for (const id of ["browser", "palette"]) {
+  const el = $(id);
+  el.addEventListener("toggle", (ev) => {
+    const d = ev.target as HTMLDetailsElement;
+    const k = d.dataset.key!;
+    if (d.open) open.add(k);
+    else open.delete(k);
+    if (k === "ga" && d.open) refreshInspector();
+  }, true);
+  el.addEventListener("click", async (ev) => {
+    const t = ev.target as HTMLElement;
+    const b = t.closest("button") as HTMLButtonElement | null;
+    if (b?.dataset.del) return void (await run({ op: model.constraints.has(+b.dataset.del) ? "delete_constraint" : "delete_feature", id: +b.dataset.del }));
+    if (b?.dataset.act === "delete") return deleteSelection();
+    if (b?.dataset.act === "clear") return void ((selection = []), changed());
+    if (b?.dataset.act === "edit" && selectedItem != null) return editDimension(selectedItem, [vp.width / 2, vp.height / 3]);
+    if (t.tagName === "INPUT") return;
+    const li = t.closest("li") as HTMLElement | null;
+    if (!li) return;
+    if (li.dataset.entity) {
+      const id = +li.dataset.entity;
+      if (mode.kind === "cmd") return pickFor(id);
+      selectedItem = null;
+      selection = selection.includes(id) ? selection.filter((x) => x !== id) : [...selection, id];
+    } else if (li.dataset.constraint || li.dataset.feature) {
+      selection = [];
+      selectedItem = +(li.dataset.constraint ?? li.dataset.feature)!;
+    }
+    changed();
+  });
+  el.addEventListener("change", async (ev) => {
+    const t = ev.target as HTMLInputElement;
+    if (t.dataset.opt) {
+      (opts as any)[t.dataset.opt] = t.checked;
+      return redraw();
+    }
+    if (t.dataset.dim) {
+      const c = model.constraints.get(+t.dataset.dim);
+      const x = Number(t.value.replace(",", "."));
+      if (!c || !Number.isFinite(x)) return toast("Please enter a number.", "error");
+      await run({ op: "set_value", id: c.id, value: c.type === "Angle" ? rad(x) : x });
+    }
+  });
+  el.addEventListener("mouseover", (ev) => {
+    const li = (ev.target as HTMLElement).closest("li") as HTMLElement | null;
+    const ent = li?.dataset.entity ? +li.dataset.entity : null;
+    const item = li?.dataset.constraint ? +li.dataset.constraint : li?.dataset.feature ? +li.dataset.feature : null;
+    if (ent !== hover || item !== hoverItem) {
+      hover = ent;
+      hoverItem = item;
+      redraw();
+    }
+  });
+}
+
+// --- ribbon, menu, prompt and navigation ---------------------------------------------------------
+
+function tool(id: string, ic: string, label: string, tip: string, key?: string, small = false): string {
+  return `<button class="tool ${small ? "small" : ""}" data-tool="${id}" title="${escape(tip)}${key ? ` (${key.toUpperCase()})` : ""}">${icon(ic, small ? 20 : 22)}${small ? "" : `<span>${label}</span>`}</button>`;
+}
+
+interface ToolDef {
+  id: string;
+  icon: string;
+  label: string;
+  tip: string;
+  key?: string;
+}
+const fromDraw = (d: DrawDef): ToolDef => ({ id: d.id, icon: d.icon, label: d.label, tip: d.tip, key: d.key });
+const SELECT_TOOL: ToolDef = { id: "select", icon: "select", label: "Select", tip: "Select and drag", key: "s" };
+const GROUPS: Record<string, ToolDef[]> = {
+  Create: [...DRAW.slice(0, 5).map(fromDraw), ...CREATE_PICK],
+  Modify: [...DRAW.slice(5).map(fromDraw), ...MODIFY],
+  Constrain: CONSTRAIN,
+};
+
+function renderRibbon(): void {
+  const group = (title: string, body: string) => `<div class="group"><div class="tools">${body}</div><div class="gtitle">${title}</div></div>`;
+  const byId = (id: string) => [SELECT_TOOL, ...Object.values(GROUPS).flat(), DIMENSION].find((t) => t.id === id)!;
+  const compact = ["select", "line", "circle", "arc", "trim", "dimension"].map((id) => {
+    const t = byId(id);
+    return tool(t.id, t.icon, t.label, t.tip, t.key);
+  }).join("") + Object.keys(GROUPS).map((g) => `<button class="tool drop" data-menu="${g}" title="More ${g.toLowerCase()} tools">${icon(GROUPS[g][0].icon, 22)}<span>${g} ▾</span></button>`).join("");
+  $("ribbon").innerHTML =
+    `<div class="quick"><button class="qbtn" data-menu="file" title="File">${icon("menu")}<span>File</span></button>` +
+    `<button class="qbtn" data-act="undo" title="Undo (Ctrl+Z)">${icon("undo")}</button><button class="qbtn" data-act="redo" title="Redo (Ctrl+Shift+Z)">${icon("redo")}</button></div>` +
+    group("Create", [tool("select", "select", "Select", "Select and drag", "s"), ...DRAW.slice(0, 5).map((d) => tool(d.id, d.icon, d.label, d.tip, d.key)), ...CREATE_PICK.map((c) => tool(c.id, c.icon, c.label, c.tip))].join("")) +
+    group("Modify", [...DRAW.slice(5).map((d) => tool(d.id, d.icon, d.label, d.tip, d.key)), ...MODIFY.map((c) => tool(c.id, c.icon, c.label, c.tip, c.key))].join("")) +
+    group("Constrain", `<div class="grid2">${CONSTRAIN.map((c) => tool(c.id, c.icon, c.label, `${c.label}: ${c.tip}`, c.key, true)).join("")}</div>`) +
+    group("Dimension", tool(DIMENSION.id, DIMENSION.icon, DIMENSION.label, DIMENSION.tip, DIMENSION.key)) +
+    `<div class="compact">${compact}</div>` +
+    `<div class="spacer"></div><div class="quick"><button class="qbtn" data-act="browser" title="Show or hide the browser">${icon("left")}</button><button class="qbtn" data-act="palette" title="Show or hide the sketch palette">${icon("right")}</button></div>`;
+  $("navbar").innerHTML = `<button data-act="fit" title="Fit to view (F)">${icon("fit")}</button><button data-act="zoomout" title="Zoom out">${icon("zoomout")}</button><button data-act="zoomin" title="Zoom in">${icon("zoomin")}</button>`;
+}
+
+function activeTool(): string {
+  return mode.kind === "select" ? "select" : mode.kind === "draw" ? mode.tool : mode.cmd.id;
+}
+function renderRibbonState(): void {
+  const t = activeTool();
+  document.querySelectorAll<HTMLButtonElement>("#ribbon .tool").forEach((b) => b.classList.toggle("active", b.dataset.tool === t));
+  ($("ribbon").querySelector('[data-act="undo"]') as HTMLButtonElement).disabled = model.undo === 0;
+  ($("ribbon").querySelector('[data-act="redo"]') as HTMLButtonElement).disabled = model.redo === 0;
+  ($("ribbon").querySelector('[data-act="browser"]') as HTMLElement).classList.toggle("on", opts.browser);
+  ($("ribbon").querySelector('[data-act="palette"]') as HTMLElement).classList.toggle("on", opts.palette);
+}
+
+function renderPrompt(): void {
+  const el = $("prompt");
+  let title = "";
+  let text = "";
+  let canDone = false;
+  if (mode.kind === "draw") {
+    const t = mode.tool;
+    const d = DRAW.find((x) => x.id === t)!;
+    title = d.label;
+    text = d.prompts[Math.min(draft.length, d.prompts.length - 1)];
+    canDone = t === "line" && draft.length > 0;
+  } else if (mode.kind === "cmd") {
+    const s = step();
+    title = mode.cmd.label;
+    text = s ? s.prompt : "";
+    canDone = !!s && ((!!s.many && mode.collecting.length > 0) || !!s.optional);
+    if (s?.many) text += mode.collecting.length ? ` (${mode.collecting.length} picked)` : "";
+  }
+  el.hidden = !title;
+  if (!title) return;
+  el.innerHTML = `<b>${escape(title)}</b><span>${escape(text)}</span>${canDone ? `<button data-act="done">Done</button>` : ""}<button class="x" data-act="cancel" title="Close (Esc)">${icon("close", 16)}</button>`;
+}
+
+async function action(a: string): Promise<void> {
+  switch (a) {
+    case "undo": case "redo": await run({ op: a }); break;
+    case "fit": fit(); break;
+    case "zoomin": vp.zoomAt([vp.width / 2, vp.height / 2], 1.4); redraw(); break;
+    case "zoomout": vp.zoomAt([vp.width / 2, vp.height / 2], 1 / 1.4); redraw(); break;
+    case "browser": opts.browser = !opts.browser; renderPanels(); break;
+    case "palette": opts.palette = !opts.palette; renderPanels(); break;
+    case "done": doneStep(); break;
+    case "cancel": toSelect(); break;
+  }
+}
+
+document.body.addEventListener("click", async (ev) => {
+  const b = (ev.target as HTMLElement).closest("button") as HTMLButtonElement | null;
+  if (!b || b.closest("#browser, #palette, #float, #toast")) return;
+  if (b.dataset.menu) return showMenu(b);
+  if (b.closest("#menu") && b.dataset.tool) hideMenu();
+  if (b.dataset.tool) {
+    const t = b.dataset.tool;
+    hideMenu();
+    if (t === "select") return toSelect();
+    const d = DRAW.find((x) => x.id === t);
+    if (d) return setMode({ kind: "draw", tool: d.id });
+    const c = ALL_CMDS.find((x) => x.id === t);
+    if (c) return startCmd(c);
+  }
+  if (b.dataset.act) return action(b.dataset.act);
+  if (b.dataset.file) return fileAction(b.dataset.file);
+});
+
+let menuFor = "";
+function showMenu(anchor: HTMLElement): void {
+  const el = $("menu");
+  const which = anchor.dataset.menu!;
+  if (!el.hidden && menuFor === which) return hideMenu();
+  menuFor = which;
+  const r = anchor.getBoundingClientRect();
+  el.style.left = `${Math.min(r.left, window.innerWidth - 230)}px`;
+  el.style.top = `${r.bottom + 4}px`;
+  el.hidden = false;
+  if (which !== "file") {
+    el.innerHTML = GROUPS[which].map((t) => `<button class="mtool" data-tool="${t.id}">${icon(t.icon, 18)}<span>${t.label}</span>${t.key ? `<kbd>${t.key.toUpperCase()}</kbd>` : ""}</button>`).join("");
     return;
   }
-  if (btn?.dataset.edit) return editDimension(+btn.dataset.edit);
-  if (btn?.dataset.delete) return void (await run({ op: "delete_constraint", id: +btn.dataset.delete }));
-  if (btn?.dataset.deleteFeature) return void (await run({ op: "delete_feature", id: +btn.dataset.deleteFeature }));
-  const li = t.closest("li") as HTMLElement | null;
-  const item = li?.dataset.constraint ?? li?.dataset.feature;
-  if (item) {
-    selectedItem = +item;
-    selection = [];
-    afterChange();
-  }
-});
-panel.addEventListener("mouseover", (ev) => {
-  const li = (ev.target as HTMLElement).closest("li") as HTMLElement | null;
-  const id = li?.dataset.constraint ? +li.dataset.constraint : null;
-  if (id !== hoverItem) {
-    hoverItem = id;
-    redraw(false);
-  }
-});
-
-function renderToolbar(): void {
-  const tools = TOOLS.map((t) => `<button class="tool ${tool === t.id ? "active" : ""}" data-tool="${t.id}" title="${t.label} (${t.key.toUpperCase()})">${t.label}</button>`).join("");
-  toolbar.innerHTML = `<span class="brand">Sketch2D</span>${tools}<span class="sep"></span>
-    <button data-cmd="undo" ${model.undo ? "" : "disabled"} title="Undo (Ctrl+Z)">Undo</button>
-    <button data-cmd="redo" ${model.redo ? "" : "disabled"} title="Redo (Ctrl+Shift+Z)">Redo</button>
-    <button data-cmd="fit" title="Fit the view (F)">Fit</button>
-    <label class="toggle"><input type="checkbox" data-cmd="glyphs" ${showConstraints ? "checked" : ""}> Constraints</label>
-    <span class="sep"></span>
-    <select data-cmd="example"><option value="">Examples…</option></select>
-    <button data-cmd="new" title="New sketch">New</button>
-    <button data-cmd="open" title="Open a JSON sketch">Open</button>
-    <button data-cmd="save" title="Save as JSON">Save</button>
-    <button data-cmd="svg" title="Export SVG">SVG</button>
-    <button data-cmd="dxf" title="Export DXF">DXF</button>
-    <input type="file" id="file" accept=".json,application/json" hidden>`;
+  el.innerHTML = `<button data-file="new">New sketch</button><button data-file="open">Open…</button><button data-file="save">Save</button>` +
+    `<hr><button data-file="svg">Export as SVG</button><button data-file="dxf">Export as DXF</button><hr><div class="mtitle">Examples</div>` +
+    examples.map((e) => `<button data-file="ex:${e.name}">${escape(e.title)}</button>`).join("");
+  el.hidden = false;
 }
+function hideMenu(): void {
+  $("menu").hidden = true;
+}
+document.addEventListener("pointerdown", (ev) => {
+  if (!(ev.target as HTMLElement).closest("#menu, [data-menu]")) hideMenu();
+});
 
+let examples: { name: string; title: string }[] = [];
 async function loadExamples(): Promise<void> {
   const a = await conn.request({ op: "examples" });
-  const sel = toolbar.querySelector("select")!;
-  sel.length = 1;
-  if (a.ok) for (const e of a.result) sel.insertAdjacentHTML("beforeend", `<option value="${e.name}">${escape(e.title)}</option>`);
+  if (a.ok) examples = a.result;
 }
 
-function updateToolbar(): void {
-  toolbar.querySelectorAll<HTMLButtonElement>("button.tool").forEach((b) => b.classList.toggle("active", b.dataset.tool === tool));
-  (toolbar.querySelector('[data-cmd="undo"]') as HTMLButtonElement).disabled = model.undo === 0;
-  (toolbar.querySelector('[data-cmd="redo"]') as HTMLButtonElement).disabled = model.redo === 0;
-}
-
-function download(name: string, text: string, type: string): void {
+function download(file: string, text: string, type: string): void {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([text], { type }));
-  a.download = name;
+  a.download = file;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
-async function exportAs(format: string): Promise<void> {
-  const a = await conn.request({ op: "export", format });
-  if (!a.ok) return toast(a.error ?? "export failed", true);
-  const types: Record<string, string> = { json: "application/json", svg: "image/svg+xml", dxf: "application/dxf" };
-  download(`sketch.${format}`, a.result, types[format]);
-}
-
-toolbar.addEventListener("click", async (ev) => {
-  const b = (ev.target as HTMLElement).closest("button");
-  if (!b) return;
-  if (b.dataset.tool) return setTool(b.dataset.tool as ToolId);
-  switch (b.dataset.cmd) {
-    case "undo": case "redo": await run({ op: b.dataset.cmd }); break;
-    case "fit": fit(); break;
-    case "new": await run({ op: "new", unit: model.unit }); break;
-    case "open": (toolbar.querySelector("#file") as HTMLInputElement).click(); break;
-    case "save": await exportAs("json"); break;
-    case "svg": await exportAs("svg"); break;
-    case "dxf": await exportAs("dxf"); break;
+async function fileAction(f: string): Promise<void> {
+  hideMenu();
+  if (f === "new") {
+    toSelect();
+    await run({ op: "new", unit: model.unit });
+    return fit();
   }
-});
-toolbar.addEventListener("change", async (ev) => {
-  const t = ev.target as HTMLInputElement;
-  if (t.dataset.cmd === "glyphs") {
-    showConstraints = t.checked;
-    redraw();
-  } else if (t.dataset.cmd === "example" && t.value) {
+  if (f === "open") return ($("file") as HTMLInputElement).click();
+  if (f.startsWith("ex:")) {
+    toSelect();
     selection = [];
-    if (await run({ op: "example", name: t.value })) fit();
-    t.value = "";
-  } else if (t.id === "file" && t.files?.[0]) {
-    try {
-      const doc = JSON.parse(await t.files[0].text());
-      selection = [];
-      if (await run({ op: "load", document: doc })) fit();
-    } catch (e) {
-      toast(`Could not read the file: ${e}`, true);
-    }
-    t.value = "";
+    if (await run({ op: "example", name: f.slice(3) })) fit();
+    return;
+  }
+  const format = f === "save" ? "json" : f;
+  const a = await conn.request({ op: "export", format });
+  if (!a.ok) return toast(humanize(a.error ?? "Export failed."), "error");
+  download(`sketch.${format}`, a.result, { json: "application/json", svg: "image/svg+xml", dxf: "application/dxf" }[format]!);
+}
+
+$("file").addEventListener("change", async (ev) => {
+  const t = ev.target as HTMLInputElement;
+  const file = t.files?.[0];
+  t.value = "";
+  if (!file) return;
+  try {
+    const doc = JSON.parse(await file.text());
+    selection = [];
+    if (await run({ op: "load", document: doc })) fit();
+  } catch {
+    toast("That file isn't a sketch.", "error");
   }
 });
-
-function setTool(t: ToolId): void {
-  tool = t;
-  draft = [];
-  updateToolbar();
-  redraw();
-}
 
 function fit(): void {
   vp.fit(extentPoints(model));
   fitted = model.entities.size > 0 || fitted;
-  redraw(false);
+  redraw();
 }
 
-// --- rendering ------------------------------------------------------------------------------
+// --- drawing ---------------------------------------------------------------------------------------
 
-function redraw(withPanel = true): void {
+function redraw(): void {
   const highlight = new Set<number>();
   for (const id of [selectedItem, hoverItem]) {
     const c = id != null ? model.constraints.get(id) : undefined;
     if (c) model.refs(c).forEach((r) => highlight.add(r));
   }
-  render(svg, vp, model, { selection, hover, selectedConstraint: selectedItem, highlight, preview: previewSvg(), showConstraints });
-  if (withPanel) {
-    renderPanel();
-    updateToolbar();
-  }
+  render(svg, vp, model, {
+    selection: activeIds(), hover, selectedItem, hoverItem, highlight, preview: previewSvg(),
+    showConstraints: opts.constraints, showPoints: opts.points, showGrid: opts.grid,
+  });
   renderStatus();
 }
 
 function renderStatus(): void {
   const w = vp.toWorld(mouse);
-  const t = TOOLS.find((x) => x.id === tool)!;
-  const hint = message || t.hint[Math.min(draft.length, t.hint.length - 1)];
-  statusbar.innerHTML = `<span class="${conn.connected ? "on" : "off"}">${conn.connected ? "●" : "○ connecting…"}</span>
-    <span>${hint}</span><span class="coords">${w[0].toFixed(2)}, ${w[1].toFixed(2)} ${model.unit}</span>`;
+  $("statusbar").innerHTML = `<span class="${conn.connected ? "on" : "off"}">${conn.connected ? "Connected" : "Connecting…"}</span>` +
+    `<span class="coords">x ${fmtNum(w[0])}  y ${fmtNum(w[1])} ${model.unit}</span><span class="muted">grid ${fmtNum(vp.gridStep())} ${model.unit}</span>`;
 }
 
-// --- pointer and keyboard -------------------------------------------------------------------
+// --- pointer, touch and wheel --------------------------------------------------------------------
 
-const screenPos = (ev: MouseEvent): XY => {
+const screenPos = (ev: { clientX: number; clientY: number }): XY => {
   const r = svg.getBoundingClientRect();
   return [ev.clientX - r.left, ev.clientY - r.top];
 };
 
-let pan: { start: XY; ox: number; oy: number } | null = null;
-let drag: { id: number; start: XY; moved: boolean } | null = null;
+const pointers = new Map<number, XY>();
+type Gesture = { kind: "tap" | "pan" | "drag"; start: XY; touch: boolean; target: Element | null; ox: number; oy: number; id?: number };
+let gesture: Gesture | null = null;
+let pinch: { d0: number; w0: XY; s0: number } | null = null;
 let dragInFlight = false;
 let dragTarget: XY | null = null;
-let spaceDown = false;
 
-async function sendDrag(): Promise<void> {
-  if (!drag || dragInFlight || !dragTarget) return;
+async function sendDrag(id: number): Promise<void> {
+  if (dragInFlight || !dragTarget) return;
   dragInFlight = true;
-  const target = dragTarget;
+  const t = dragTarget;
   dragTarget = null;
-  const a = await conn.request({ op: "drag", id: drag.id, x: target[0], y: target[1] });
+  const a = await conn.request({ op: "drag", id, x: t[0], y: t[1] });
   dragInFlight = false;
   if (a.ok) {
     model.apply(a);
-    redraw(false);
+    redraw();
   }
-  if (dragTarget) sendDrag();
+  if (dragTarget) sendDrag(id);
 }
 
-svg.addEventListener("contextmenu", (ev) => ev.preventDefault());
+function startPinch(): void {
+  const [a, b] = [...pointers.values()];
+  const mid: XY = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+  pinch = { d0: Math.max(dist(a, b), 1), w0: vp.toWorld(mid), s0: vp.scale };
+}
 
-svg.addEventListener("mousedown", (ev) => {
+svg.addEventListener("pointerdown", (ev) => {
   svg.focus();
   const s = screenPos(ev);
-  if (ev.button === 1 || ev.button === 2 || spaceDown) {
-    if (ev.button === 2 && draft.length) {
-      draft = [];
-      return redraw(false);
-    }
-    pan = { start: s, ox: vp.ox, oy: vp.oy };
-    return;
+  mouse = s;
+  try {
+    svg.setPointerCapture(ev.pointerId);
+  } catch {
+    // synthetic pointers cannot be captured
   }
-  if (ev.button !== 0) return;
-  lastClick = vp.toWorld(s);
-  if (tool !== "select") return void toolClick(s);
-  const id = pick(vp, model, s);
-  if (id != null && model.isPoint(id)) drag = { id, start: s, moved: false };
-  else select(s, ev);
+  pointers.set(ev.pointerId, s);
+  if (pointers.size === 2) {
+    if (gesture?.kind === "drag") void endDrag();
+    gesture = null;
+    return startPinch();
+  }
+  if (pointers.size > 2) return;
+  const touch = ev.pointerType !== "mouse";
+  const panOnly = ev.pointerType === "mouse" && ev.button !== 0;
+  gesture = { kind: panOnly ? "pan" : "tap", start: s, touch, target: ev.target as Element, ox: vp.ox, oy: vp.oy };
 });
 
-function select(s: XY, ev: MouseEvent): void {
-  const target = ev.target as Element;
-  const label = target.closest?.("[data-constraint]") as HTMLElement | null;
-  const id = pick(vp, model, s);
-  if (id == null && label) {
-    selectedItem = +label.dataset.constraint!;
-    selection = [];
-  } else if (id == null) {
-    const f = pickFeature(vp, model, s);
-    selectedItem = f;
-    selection = [];
-  } else {
-    selectedItem = null;
-    if (ev.shiftKey || ev.metaKey || ev.ctrlKey) selection = selection.includes(id) ? selection.filter((x) => x !== id) : [...selection, id];
-    else selection = selection.length === 1 && selection[0] === id ? [] : [id];
-  }
-  afterChange();
-}
-
-window.addEventListener("mousemove", (ev) => {
+svg.addEventListener("pointermove", (ev) => {
   const s = screenPos(ev);
   mouse = s;
-  if (pan) {
-    vp.ox = pan.ox + s[0] - pan.start[0];
-    vp.oy = pan.oy + s[1] - pan.start[1];
-    return redraw(false);
+  if (!pointers.has(ev.pointerId)) {
+    // hovering with a mouse
+    const h = pick(vp, model, s, 9);
+    const item = ((ev.target as Element).closest?.("[data-constraint]") as HTMLElement | null)?.dataset.constraint;
+    hover = h;
+    hoverItem = item ? +item : null;
+    return redraw();
   }
-  if (drag) {
-    if (!drag.moved && dist(s, drag.start) < 3) return;
-    drag.moved = true;
+  pointers.set(ev.pointerId, s);
+  if (pinch && pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    const mid: XY = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+    vp.scale = Math.min(1e5, Math.max(1e-3, (pinch.s0 * dist(a, b)) / pinch.d0));
+    vp.ox = mid[0] - pinch.w0[0] * vp.scale;
+    vp.oy = mid[1] + pinch.w0[1] * vp.scale;
+    return redraw();
+  }
+  const g = gesture;
+  if (!g) return;
+  if (g.kind === "tap") {
+    if (dist(s, g.start) < (g.touch ? 10 : 4)) return;
+    const p = mode.kind === "select" ? pick(vp, model, g.start, g.touch ? 18 : 9, (e) => e.type === "point") : null;
+    if (p != null) {
+      g.kind = "drag";
+      g.id = p;
+    } else g.kind = "pan";
+  }
+  if (g.kind === "pan") {
+    vp.ox = g.ox + s[0] - g.start[0];
+    vp.oy = g.oy + s[1] - g.start[1];
+    redraw();
+  } else if (g.kind === "drag") {
     dragTarget = vp.toWorld(s);
-    sendDrag();
-    return;
+    sendDrag(g.id!);
   }
-  if (ev.target !== svg && !svg.contains(ev.target as Node)) return;
-  const h = tool === "select" || tool === "trim" || tool === "extend" ? pick(vp, model, s) : pick(vp, model, s, 8, (e) => e.type === "point");
-  hover = h;
-  redraw(false); // also updates the tool preview and the coordinates
 });
 
-window.addEventListener("mouseup", async (ev) => {
-  if (pan) {
-    pan = null;
+async function endDrag(): Promise<void> {
+  while (dragInFlight) await new Promise((r) => setTimeout(r, 5));
+  await run({ op: "drag_end" });
+}
+
+function pointerEnd(ev: PointerEvent, cancelled: boolean): void {
+  pointers.delete(ev.pointerId);
+  if (pinch) {
+    if (pointers.size < 2) pinch = null;
+    gesture = null;
     return;
   }
-  if (!drag) return;
-  const d = drag;
-  drag = null;
-  if (d.moved) {
-    while (dragInFlight) await new Promise((r) => setTimeout(r, 5));
-    await run({ op: "drag_end" });
-  } else select(screenPos(ev), ev);
+  const g = gesture;
+  gesture = null;
+  if (!g) return;
+  if (g.kind === "drag") void endDrag();
+  else if (g.kind === "tap" && !cancelled) void onTap(g.start, g.target, g.touch);
+}
+svg.addEventListener("pointerup", (ev) => pointerEnd(ev, false));
+svg.addEventListener("pointercancel", (ev) => pointerEnd(ev, true));
+svg.addEventListener("pointerleave", () => {
+  if (pointers.size === 0 && (hover != null || hoverItem != null)) {
+    hover = hoverItem = null;
+    redraw();
+  }
 });
-
+svg.addEventListener("contextmenu", (ev) => ev.preventDefault());
 svg.addEventListener("dblclick", (ev) => {
-  const label = (ev.target as Element).closest?.("[data-constraint]") as HTMLElement | null;
-  if (label) editDimension(+label.dataset.constraint!);
-  else if (tool === "segment" && draft.length) {
-    draft = [];
-    redraw(false);
+  if (mode.kind === "draw" && mode.tool === "line") {
+    ev.preventDefault();
+    doneStep();
   }
 });
 
-svg.addEventListener(
-  "wheel",
-  (ev) => {
-    ev.preventDefault();
-    vp.zoomAt(screenPos(ev), Math.exp(-ev.deltaY * 0.0015));
-    redraw(false);
-  },
-  { passive: false },
-);
+svg.addEventListener("wheel", (ev) => {
+  ev.preventDefault();
+  const s = screenPos(ev);
+  // pinch on a trackpad arrives with ctrlKey; a mouse wheel moves in coarse integer steps
+  const mouseWheel = ev.deltaMode !== 0 || (ev.deltaX === 0 && Number.isInteger(ev.deltaY) && Math.abs(ev.deltaY) >= 40);
+  if (ev.ctrlKey || ev.metaKey) vp.zoomAt(s, Math.exp(-ev.deltaY * 0.01));
+  else if (mouseWheel) vp.zoomAt(s, Math.exp(-ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0015)));
+  else {
+    vp.ox -= ev.deltaX;
+    vp.oy -= ev.deltaY;
+  }
+  redraw();
+}, { passive: false });
+
+// keep the browser from zooming the page on pinch (Safari)
+for (const t of ["gesturestart", "gesturechange"]) document.addEventListener(t, (e) => e.preventDefault());
 
 window.addEventListener("keydown", async (ev) => {
-  if (!modal.hidden || (ev.target as HTMLElement).tagName === "INPUT" || (ev.target as HTMLElement).tagName === "SELECT") return;
+  const t = ev.target as HTMLElement;
+  if (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA") return;
   const mod = ev.ctrlKey || ev.metaKey;
-  if (mod && ev.key.toLowerCase() === "z") {
+  const k = ev.key.toLowerCase();
+  if (mod && k === "z") {
     ev.preventDefault();
-    await run({ op: ev.shiftKey ? "redo" : "undo" });
-  } else if (mod && ev.key.toLowerCase() === "y") {
-    ev.preventDefault();
-    await run({ op: "redo" });
-  } else if (mod && ev.key.toLowerCase() === "a") {
-    ev.preventDefault();
-    selection = [...model.entities.keys()];
-    afterChange();
-  } else if (mod) return;
-  else if (ev.key === "Escape") {
-    if (draft.length) draft = [];
-    else if (selection.length || selectedItem != null) (selection = []), (selectedItem = null);
-    else setTool("select");
-    afterChange();
-  } else if (ev.key === "Delete" || ev.key === "Backspace") {
-    ev.preventDefault();
-    await deleteSelection();
-  } else if (ev.key === " ") {
-    spaceDown = true;
-    ev.preventDefault();
-  } else if (ev.key.toLowerCase() === "f") fit();
-  else {
-    const t = TOOLS.find((x) => x.key === ev.key.toLowerCase());
-    if (t) setTool(t.id);
+    return void (await run({ op: ev.shiftKey ? "redo" : "undo" }));
   }
-});
-window.addEventListener("keyup", (ev) => {
-  if (ev.key === " ") spaceDown = false;
+  if (mod && k === "y") return void (ev.preventDefault(), await run({ op: "redo" }));
+  if (mod && k === "a") {
+    ev.preventDefault();
+    toSelect();
+    selection = [...model.entities.values()].filter((e) => !isHelperPoint(e)).map((e) => e.id);
+    return changed();
+  }
+  if (mod) return;
+  if (ev.key === "Escape") {
+    hideMenu();
+    if (mode.kind === "draw" && draft.length) {
+      draft = [];
+      return changed();
+    }
+    if (mode.kind === "cmd" && (mode.done.length || mode.collecting.length)) return setMode({ kind: "cmd", cmd: mode.cmd, done: [], collecting: [] });
+    if (mode.kind !== "select") return toSelect();
+    selection = [];
+    selectedItem = null;
+    return changed();
+  }
+  if (ev.key === "Enter") return doneStep();
+  if (ev.key === "Delete" || ev.key === "Backspace") return void (ev.preventDefault(), await deleteSelection());
+  if (k === "f") return fit();
+  if (k === "s") return toSelect();
+  const d = DRAW.find((x) => x.key === k);
+  if (d) return setMode({ kind: "draw", tool: d.id });
+  const c = ALL_CMDS.find((x) => x.key === k);
+  if (c) startCmd(c);
 });
 
 new ResizeObserver(() => {
   const r = wrap.getBoundingClientRect();
-  const first = vp.width === 800 && vp.height === 600 && !fitted;
+  const first = vp.width === 800 && vp.height === 600;
   vp.width = r.width;
   vp.height = r.height;
   svg.setAttribute("width", String(r.width));
   svg.setAttribute("height", String(r.height));
   if (first) vp.fit([]);
-  redraw(false);
+  redraw();
 }).observe(wrap);
 
-// --- start -----------------------------------------------------------------------------------
+// --- start -------------------------------------------------------------------------------------------
 
 conn.onOpen = () => {
-  message = "";
   loadState();
   loadExamples();
 };
 conn.onClose = () => renderStatus();
 conn.onBroadcast = (a) => {
   model.apply(a);
-  afterChange();
+  changed();
 };
-renderToolbar();
-renderPanel();
+renderRibbon();
+renderPanels();
 conn.connect();
