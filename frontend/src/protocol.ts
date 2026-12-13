@@ -49,10 +49,19 @@ export interface Delta<T> {
   removed: number[];
 }
 
+export interface Param {
+  name: string;
+  kind: "length" | "angle" | "number";
+  expr: string;
+  value?: number; // sketch unit, radians or plain
+  error?: string;
+}
+
 export interface Changes {
   entities: Delta<Entity>;
   constraints: Delta<Constraint>;
   features: Delta<Feature>;
+  parameters?: Param[];
   unit?: string;
 }
 

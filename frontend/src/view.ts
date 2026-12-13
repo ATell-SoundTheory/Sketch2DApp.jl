@@ -228,7 +228,23 @@ function linearFrame(a: XY, b: XY, text: string, from?: XY): DimFrame | null {
   return { kind: "linear", a, b, n, from, text };
 }
 
+/** Whether a dimension has a name of its own (not the default d<id>). */
+export const customName = (c: Constraint) => typeof c.name === "string" && !/^d\d+$/.test(c.name);
+
+/** The text of a dimension: measured ones in parentheses, named ones with their name. */
+export function dimLabel(c: Constraint, value: string): string {
+  if (c.reference) return `(${value})`;
+  if (customName(c)) return `${c.name} = ${value}`;
+  return c.expr ? `fx: ${value}` : value;
+}
+
 export function dimFrame(m: Model, c: Constraint): DimFrame | null {
+  const f = rawFrame(m, c);
+  if (f) f.text = dimLabel(c, f.text);
+  return f;
+}
+
+function rawFrame(m: Model, c: Constraint): DimFrame | null {
   const ent = (k: string) => m.entities.get(c[k] as number);
   switch (c.type) {
     case "Distance": {
@@ -346,7 +362,7 @@ function dimSvg(v: Viewport, f: DimFrame, place: Place | undefined, cls: string,
 
 function dimensionSvg(v: Viewport, m: Model, c: Constraint, cls: string): string {
   const f = dimFrame(m, c);
-  return f ? dimSvg(v, f, c.place as Place | undefined, cls, c.id) : "";
+  return f ? dimSvg(v, f, c.place as Place | undefined, c.reference ? `${cls} ref` : cls, c.id) : "";
 }
 
 export const DIMENSIONS = new Set(["Distance", "HorizontalDistance", "VerticalDistance", "Radius", "Diameter", "Angle"]);

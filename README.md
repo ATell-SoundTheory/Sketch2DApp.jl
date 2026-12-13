@@ -33,6 +33,11 @@ hidden.
 - **Dimension**: tap a line for its length, a circle for its radius, two points for a
   distance or two lines for an angle. Tap a dimension to change it, or drag it to move it
   (its position is saved with the sketch).
+- **Parameters**: name the sizes you reuse (say `width = 90` and `wall = width / 15`) in
+  the Parameters section, then type expressions like `width - 2 * wall` or `d12 / 2` into
+  any dimension. Every dimension has a name you can change in the palette. Units are
+  checked: `width + 3 mm` works, `width + 30°` doesn't. Switch on *Measure only* to have a
+  dimension show a size instead of setting it.
 
 Tools work either way round: select geometry and then pick a tool, or pick a tool and
 follow the prompt above the drawing. Values are typed into a small box next to where you

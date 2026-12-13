@@ -76,6 +76,23 @@ li:hover .del, li.selected .del { opacity: 1; }
 .del:hover { color: var(--over); background: #fde8e8; }
 .dimval { width: 64px; font: inherit; text-align: right; padding: 2px 6px; border: 1px solid transparent; border-radius: 4px; background: transparent; }
 .dimval:hover, .dimval:focus { border-color: var(--line); background: white; outline: none; }
+.dimval.measured { color: var(--muted); display: inline-block; }
+.dimval:focus { width: 120px; text-align: left; }
+.sbody li.param { flex-wrap: wrap; gap: 4px 6px; cursor: default; }
+.param input { font: inherit; padding: 2px 6px; border: 1px solid transparent; border-radius: 4px; background: transparent; min-width: 0; }
+.param input:hover, .param input:focus { border-color: var(--line); background: white; outline: none; }
+.param .pname { width: 72px; font-weight: 600; }
+.param .pexpr { flex: 1; }
+.param .eq { color: var(--muted); }
+.param .pinfo { flex-basis: 100%; display: flex; align-items: center; gap: 8px; padding-left: 6px; }
+.param select { font: inherit; font-size: 12px; color: var(--muted); border: 0; background: transparent; padding: 0; }
+.sbody li.param.conflict em { color: var(--over); }
+.form label { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
+.form label span { width: 44px; color: var(--muted); }
+.form input { flex: 1; min-width: 0; font: inherit; padding: 4px 6px; border: 1px solid var(--line); border-radius: 5px; }
+.form input[readonly] { color: var(--muted); background: var(--panel2); }
+.form em { font-style: normal; color: var(--muted); }
+.form .fx { margin: -2px 0 4px 50px; font-size: 12px; }
 .row { display: flex; gap: 6px; flex-wrap: wrap; }
 .row button { display: flex; align-items: center; gap: 4px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px; background: white; }
 .row button:hover { background: var(--panel2); }
@@ -127,6 +144,8 @@ li:hover .del, li.selected .del { opacity: 1; }
 #canvas .dim text { fill: currentColor; font-size: 12.5px; font-weight: 600; paint-order: stroke; stroke: var(--canvas); stroke-width: 5px; stroke-linejoin: round; }
 #canvas .dim.hover, #canvas .dim.selected { color: var(--select); }
 #canvas .dim.conflict { color: var(--over); }
+#canvas .dim.ref { color: #7a8088; }
+#canvas .dim.ref.hover, #canvas .dim.ref.selected { color: var(--select); }
 #canvas .badge { color: #5b6066; cursor: pointer; }
 #canvas .badge rect { fill: white; stroke: #cfd1d4; stroke-width: 1; }
 #canvas .badge.hover rect, #canvas .badge.selected rect { stroke: var(--select); fill: #fff4e5; }
@@ -149,6 +168,10 @@ li:hover .del, li.selected .del { opacity: 1; }
 #float input { width: 84px; font: inherit; font-size: 14px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; text-align: right; }
 #float input:focus { outline: 2px solid #b8dcf3; border-color: var(--accent); }
 #float em { font-style: normal; color: var(--muted); width: 22px; }
+#float input.expr { width: 150px; text-align: left; }
+#float .preview { font-size: 12px; color: var(--muted); margin: -2px 0 2px; min-height: 0; }
+#float .preview:empty { display: none; }
+#float .preview.error { color: var(--over); max-width: 240px; }
 #float .fbuttons { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
 #float .fbuttons button { border: 1px solid var(--line); background: white; border-radius: 6px; padding: 4px 10px; }
 #float .fbuttons .ok { background: var(--accent); border-color: var(--accent); color: white; }

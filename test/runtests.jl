@@ -44,6 +44,11 @@ using Test
                     WebSockets.send(a, JSON.json(Dict("rid" => 4, "op" => "examples")))
                     names = [e["name"] for e in recv(a)["result"]]
                     @test "bracket" in names
+                    WebSockets.send(b, JSON.json(Dict("rid" => 7, "op" => "parameter", "name" => "width", "expr" => "40")))
+                    @test recv(b)["ok"]
+                    @test recv(a)["changes"]["parameters"][1]["value"] == 40
+                    WebSockets.send(a, JSON.json(Dict("rid" => 8, "op" => "evaluate", "expr" => "width / 2", "kind" => "length")))
+                    @test recv(a)["result"] == 20
                     WebSockets.send(b, JSON.json(Dict("rid" => 9, "op" => "example", "name" => "flange")))
                     r = recv(b)
                     @test r["ok"] && r["dof"] == 0

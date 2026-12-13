@@ -1,8 +1,8 @@
 import "./style.css";
 import { icon } from "./icons";
 import { Model } from "./model";
-import { Connection, type Answer, type Constraint, type Entity, type XY } from "./protocol";
-import { DIMENSIONS, GLYPH, Viewport, dimFrame, dist, extentPoints, fmtNum, lineOf, pick, pickFeature, placementAt, render, sub, type Place } from "./view";
+import { Connection, type Answer, type Constraint, type Entity, type Param, type XY } from "./protocol";
+import { DIMENSIONS, GLYPH, Viewport, customName, dimFrame, dist, extentPoints, fmtNum, lineOf, pick, pickFeature, placementAt, render, sub, type Place } from "./view";
 
 const $ = (id: string) => document.getElementById(id)!;
 const conn = new Connection();
@@ -42,28 +42,41 @@ function humanize(err: string): string {
     [/not connected|connection lost/i, "Lost the connection to Julia. Reconnecting…"],
     [/must be positive/i, "The value must be greater than zero."],
     [/must be non-negative/i, "The value can't be negative."],
+    [/unknown name "(.+?)"/, "There's nothing called $1. Add it under Parameters."],
+    [/circular reference: (.*)/, "That goes round in a circle: $1."],
+    [/it is measured from the sketch, so it cannot drive/, "Measured dimensions can't set other sizes."],
+    [/is measured from the sketch and cannot be set/, "This dimension only measures. Turn off Measure only to set it."],
+    [/is used by (.*)/, "It's still used by $1."],
+    [/the expression is incomplete|expected "\)"/, "The expression isn't finished."],
+    [/is not a valid name/, "Names use letters, digits and _, and start with a letter."],
+    [/reserved for a unit|reserved for dimensions/, "That name is taken by a unit, function or dimension."],
+    [/there is already a (parameter|dimension)/, "That name is already used."],
   ];
   for (const [re, msg] of rules) {
     const m = e.match(re);
     if (m) return msg.replace("$1", m[1] ?? "");
   }
-  return e.length > 140 ? e.slice(0, 137) + "…" : e;
+  const s = e.charAt(0).toUpperCase() + e.slice(1);
+  return s.length > 140 ? s.slice(0, 137) + "…" : s;
 }
 
 let toastTimer = 0;
-function toast(text: string, kind: "info" | "error" = "info", undo = false): void {
+let toastAction: (() => Promise<unknown>) | null = null;
+function toast(text: string, kind: "info" | "error" = "info", undo = false, action?: { label: string; run: () => Promise<unknown> }): void {
   const el = $("toast");
   el.className = kind;
-  el.innerHTML = `<span>${escape(text)}</span>${undo ? `<button data-toast="undo">Undo</button>` : ""}`;
+  toastAction = action?.run ?? null;
+  el.innerHTML = `<span>${escape(text)}</span>${action ? `<button data-toast="action">${escape(action.label)}</button>` : ""}${undo ? `<button data-toast="undo">Undo</button>` : ""}`;
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => (el.hidden = true), undo ? 7000 : 4000);
+  toastTimer = window.setTimeout(() => (el.hidden = true), undo || action ? 7000 : 4000);
 }
 $("toast").addEventListener("click", async (ev) => {
-  if ((ev.target as HTMLElement).dataset.toast === "undo") {
-    $("toast").hidden = true;
-    await run({ op: "undo" });
-  }
+  const what = (ev.target as HTMLElement).dataset.toast;
+  if (!what) return;
+  $("toast").hidden = true;
+  if (what === "undo") await run({ op: "undo" });
+  else await toastAction?.();
 });
 const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
 
@@ -174,20 +187,81 @@ interface Field {
   unit?: string;
   int?: boolean;
 }
-let floatResolve: ((v: number[] | null) => void) | null = null;
+let floatResolve: ((v: any) => void) | null = null;
+
+function placeFloat(el: HTMLElement, at: XY): void {
+  el.hidden = false;
+  const r = wrap.getBoundingClientRect();
+  el.style.left = `${Math.max(8, Math.min(r.width - el.offsetWidth - 8, at[0] + 16))}px`;
+  el.style.top = `${Math.max(8, Math.min(r.height - el.offsetHeight - 8, at[1] + 16))}px`;
+}
+const FBUTTONS = `<div class="fbuttons"><button type="button" class="cancel" title="Cancel (Esc)">${icon("close", 16)}</button><button type="submit" class="ok" title="OK (Enter)">${icon("check", 16)}</button></div>`;
+const TEXT_INPUT = `inputmode="text" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"`;
+const isNumber = (s: string) => /^\s*[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?\s*$/.test(s);
+type Kind = "length" | "angle" | "number";
+const unitOf = (k: Kind) => (k === "angle" ? "°" : k === "length" ? model.unit : "");
+const fmtKind = (v: number, k: Kind) => (k === "angle" ? `${fmtNum(deg(v))}°` : k === "length" ? `${fmtNum(v)} ${model.unit}` : fmtNum(v));
+
+/** Ask for a value that may be an expression such as "width / 2", showing its result as you type. */
+function askExpr(title: string, label: string, initial: string, kind: Kind, at: XY = lastTap): Promise<string | null> {
+  const el = $("float");
+  floatResolve?.(null);
+  el.innerHTML = `<form><div class="ftitle">${escape(title)}</div><label><span>${escape(label)}</span><input name="x" class="expr" ${TEXT_INPUT} value="${escape(initial)}"><em>${unitOf(kind)}</em></label>` +
+    `<div class="preview"></div>${FBUTTONS}</form>`;
+  placeFloat(el, at);
+  const form = el.querySelector("form")!;
+  const input = form.querySelector("input")!;
+  const preview = form.querySelector(".preview") as HTMLElement;
+  input.focus();
+  input.select();
+  let seq = 0;
+  // null if the expression is fine, else a message
+  const check = async (text: string): Promise<string | null> => {
+    const n = ++seq;
+    const a = await conn.request({ op: "evaluate", expr: text, kind });
+    if (n !== seq) return null;
+    preview.className = a.ok ? "preview" : "preview error";
+    preview.textContent = a.ok ? (isNumber(text) ? "" : `= ${fmtKind(a.result, kind)}`) : humanize(a.error ?? "");
+    return a.ok ? null : preview.textContent;
+  };
+  let timer = 0;
+  input.addEventListener("input", () => {
+    clearTimeout(timer);
+    const text = input.value.trim();
+    if (!text || isNumber(text)) return void ((preview.textContent = ""), (preview.className = "preview"));
+    timer = window.setTimeout(() => check(text), 150);
+  });
+  if (!isNumber(initial)) check(initial);
+  return new Promise((resolve) => {
+    floatResolve = resolve;
+    const done = (v: string | null) => {
+      el.hidden = true;
+      el.innerHTML = "";
+      floatResolve = null;
+      svg.focus();
+      resolve(v);
+    };
+    form.onsubmit = async (ev) => {
+      ev.preventDefault();
+      const text = input.value.trim().replace(/^(-?\d+),(\d+)$/, "$1.$2");
+      if (!text) return;
+      clearTimeout(timer);
+      if (!(await check(text))) done(text);
+    };
+    form.querySelector(".cancel")!.addEventListener("click", () => done(null));
+    form.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") done(null);
+    });
+  });
+}
 
 function askAt(title: string, fields: Field[], at: XY = lastTap): Promise<number[] | null> {
   const el = $("float");
   floatResolve?.(null);
   el.innerHTML = `<form><div class="ftitle">${escape(title)}</div>${fields
     .map((f, i) => `<label><span>${escape(f.label)}</span><input name="f${i}" inputmode="decimal" autocomplete="off" value="${fmtNum(f.value)}"><em>${f.unit ?? ""}</em></label>`)
-    .join("")}<div class="fbuttons"><button type="button" class="cancel" title="Cancel (Esc)">${icon("close", 16)}</button><button type="submit" class="ok" title="OK (Enter)">${icon("check", 16)}</button></div></form>`;
-  el.hidden = false;
-  const r = wrap.getBoundingClientRect();
-  const w = el.offsetWidth;
-  const h = el.offsetHeight;
-  el.style.left = `${Math.max(8, Math.min(r.width - w - 8, at[0] + 16))}px`;
-  el.style.top = `${Math.max(8, Math.min(r.height - h - 8, at[1] + 16))}px`;
+    .join("")}${FBUTTONS}</form>`;
+  placeFloat(el, at);
   const form = el.querySelector("form")!;
   const first = form.querySelector("input")!;
   first.focus();
@@ -287,16 +361,16 @@ const DIMENSION: Cmd = {
     const c = b?.[0];
     if (c == null) {
       if (isRound(a)) {
-        const r = await askOne("Radius", "Radius", model.entities.get(a)!.shape!.radius!);
-        return r != null && constrain({ type: "Radius", c: a, r });
+        const r = await askExpr("Radius", "Radius", fmtNum(model.entities.get(a)!.shape!.radius!), "length");
+        return r != null && addDimension({ type: "Radius", c: a, r });
       }
-      const L = await askOne("Length", "Length", segLength(a));
-      return L != null && constrain({ type: "Distance", a, b: null, d: L });
+      const L = await askExpr("Length", "Length", fmtNum(segLength(a)), "length");
+      return L != null && addDimension({ type: "Distance", a, b: null, d: L });
     }
     const [p, q] = isPt(a) ? [a, c] : [c, a]; // point first
     if (isLin(a) && isLin(c)) {
-      const v = await askAt("Angle", [{ label: "Angle", value: currentAngle(a, c), unit: "°" }]);
-      return v && constrain({ type: "Angle", a, v: null, b: c, angle: rad(v[0]) });
+      const v = await askExpr("Angle", "Angle", fmtNum(currentAngle(a, c)), "angle");
+      return v != null && addDimension({ type: "Angle", a, v: null, b: c, angle: v });
     }
     let d0: number;
     if (isPt(q)) d0 = dist(model.xy(p)!, model.xy(q)!);
@@ -304,10 +378,22 @@ const DIMENSION: Cmd = {
       const l = lineOf(model.entities.get(q)!);
       d0 = Math.abs(wedge(l.d, sub(model.xy(p)!, l.p)));
     }
-    const d = await askOne("Distance", "Distance", d0);
-    return d != null && constrain({ type: "Distance", a: p, b: q, d });
+    const d = await askExpr("Distance", "Distance", fmtNum(d0), "length");
+    return d != null && addDimension({ type: "Distance", a: p, b: q, d });
   },
 };
+
+// A dimension that other constraints already determine can measure instead.
+async function addDimension(spec: Record<string, unknown>): Promise<Answer | null> {
+  const a = await constrain(spec);
+  const id = a?.result as number | undefined;
+  if (a && id != null && (a.solve?.conflicting.includes(id) || a.solve?.redundant.includes(id)))
+    toast("Other constraints already set this size.", "error", false, {
+      label: "Measure it instead",
+      run: async () => (await run({ op: "undo" })) && constrain({ ...spec, reference: true }),
+    });
+  return a;
+}
 
 const many = (prompt: string, filter: (id: number) => boolean): Step => ({ prompt: `${prompt}, then press Done`, filter, many: true });
 
@@ -627,13 +713,15 @@ function dimValue(c: Constraint): number | null {
   return null;
 }
 
+const dimText = (c: Constraint) => (c.expr as string | undefined) ?? fmtNum(dimValue(c)!);
+const dimKind = (c: Constraint): Kind => (c.type === "Angle" ? "angle" : "length");
+
 async function editDimension(id: number, at: XY = lastTap): Promise<void> {
   const c = model.constraints.get(id);
-  const v = c ? dimValue(c) : null;
-  if (!c || v == null) return;
-  const ang = c.type === "Angle";
-  const x = await askAt(cname(c), [{ label: cname(c), value: v, unit: ang ? "°" : model.unit }], at);
-  if (x) await run({ op: "set_value", id, value: ang ? rad(x[0]) : x[0] });
+  if (!c || dimValue(c) == null) return;
+  if (c.reference) return toast("This dimension only measures. Turn off Measure only to set it.");
+  const x = await askExpr(customName(c) ? `${cname(c)} ${c.name}` : cname(c), cname(c), dimText(c), dimKind(c), at);
+  if (x != null && x !== dimText(c)) await run({ op: "set_value", id, value: x });
 }
 
 async function deleteSelection(): Promise<void> {
@@ -647,6 +735,16 @@ async function deleteSelection(): Promise<void> {
   selection = [];
   for (const id of ids) if (model.entities.has(id)) await run({ op: "delete", id, cascade: true });
   changed();
+}
+
+async function addParameter(): Promise<void> {
+  let n = model.parameters.length + 1;
+  while (model.parameters.some((p) => p.name === `p${n}`)) n++;
+  open.add("parameters");
+  if (!(await run({ op: "parameter", name: `p${n}`, expr: "10", kind: "length" }))) return;
+  const input = document.querySelector(`[data-pname="p${n}"]`) as HTMLInputElement | null;
+  input?.focus();
+  input?.select();
 }
 
 // --- inspector ----------------------------------------------------------------------------------
@@ -681,13 +779,23 @@ function renderBrowser(): void {
   const conflict = new Set(model.solve?.conflicting ?? []);
   const crow = (c: Constraint) => row(c.id, `${cname(c)} <span class="muted">${model.refs(c).map(name).join(", ")}</span>`, GLYPH[c.type] ?? "dimension", "constraint", selectedItem === c.id, conflict.has(c.id) ? "conflict" : "", true);
   const drow = (c: Constraint) => {
-    const v = dimValue(c)!;
-    return `<li class="${selectedItem === c.id ? "selected" : ""} ${conflict.has(c.id) ? "conflict" : ""}" data-constraint="${c.id}">${icon(GLYPH[c.type] ?? "dimension", 16)}<span class="label">${cname(c)}</span>` +
-      `<input class="dimval" data-dim="${c.id}" inputmode="decimal" value="${fmtNum(v)}"><em>${c.type === "Angle" ? "°" : model.unit}</em><button class="del" data-del="${c.id}" title="Remove">${icon("close", 14)}</button></li>`;
+    const val = c.reference ? `<span class="dimval measured" title="Measured">(${fmtNum(dimValue(c)!)})</span>`
+      : `<input class="dimval" data-dim="${c.id}" ${TEXT_INPUT} value="${escape(dimText(c))}" title="${c.expr ? `= ${fmtNum(dimValue(c)!)}` : "A number or an expression"}">`;
+    return `<li class="${selectedItem === c.id ? "selected" : ""} ${conflict.has(c.id) ? "conflict" : ""}" data-constraint="${c.id}">${icon(GLYPH[c.type] ?? "dimension", 16)}<span class="label">${cname(c)} <span class="muted">${escape(String(c.name ?? ""))}</span></span>` +
+      `${val}<em>${unitOf(dimKind(c))}</em><button class="del" data-del="${c.id}" title="Remove">${icon("close", 14)}</button></li>`;
   };
+  const kinds = (p: Param) => `<select data-pkind="${escape(p.name)}" title="What it measures">${(["length", "angle", "number"] as const).map((k) => `<option value="${k}" ${p.kind === k ? "selected" : ""}>${k === "number" ? "Number" : k === "angle" ? "Angle" : "Length"}</option>`).join("")}</select>`;
+  const prow = (p: Param) => `<li class="param ${p.error ? "conflict" : ""}">` +
+    `<input class="pname" data-pname="${escape(p.name)}" ${TEXT_INPUT} value="${escape(p.name)}" title="Name"><span class="eq">=</span>` +
+    `<input class="pexpr" data-pexpr="${escape(p.name)}" ${TEXT_INPUT} value="${escape(p.expr)}" title="A number or an expression">` +
+    `<button class="del" data-pdel="${escape(p.name)}" title="Remove">${icon("close", 14)}</button>` +
+    `<div class="pinfo">${kinds(p)}<em>${p.error ? escape(humanize(p.error)) : p.value != null && !isNumber(p.expr) ? `= ${fmtKind(p.value, p.kind)}` : unitOf(p.kind)}</em></div></li>`;
+  const params = `${model.parameters.length ? `<ul>${model.parameters.map(prow).join("")}</ul>` : `<p class="muted">Name the sizes you reuse, like width or wall, then type them into dimensions: width / 2</p>`}` +
+    `<div class="row"><button data-act="addparam">${icon("plus", 16)} Add parameter</button></div>`;
   const feats = [...model.features.values()].map((f) =>
     row(f.id, `${FNAME[f.type] ?? f.type}${f.shapes ? "" : ` <span class="warn">can't be built</span>`}`, f.type === "OffsetFeature" ? "offset" : f.type === "MirrorFeature" ? "mirror" : f.type === "CircularPatternFeature" ? "cpattern" : "rpattern", "feature", selectedItem === f.id, "", true)).join("");
   el.innerHTML = `<div class="ptitle">Sketch <span class="muted">${model.unit}</span></div>` +
+    section("parameters", "Parameters", params, model.parameters.length || undefined) +
     section("geometry", "Geometry", ents.length ? `<ul>${geo}</ul>` : `<p class="muted">Nothing drawn yet.</p>`, ents.length) +
     section("dimensions", "Dimensions", dims.length ? `<ul>${dims.map(drow).join("")}</ul>` : `<p class="muted">Use Dimension to set sizes.</p>`, dims.length) +
     section("constraints", "Constraints", plain.length ? `<ul>${plain.map(crow).join("")}</ul>` : `<p class="muted">None yet.</p>`, plain.length) +
@@ -740,8 +848,13 @@ function renderPalette(): void {
     const c = model.constraints.get(selectedItem);
     const f = model.features.get(selectedItem);
     const label = c ? `${cname(c)} <span class="muted">${model.refs(c).map(name).join(", ")}</span>` : f ? FNAME[f.type] ?? f.type : "";
-    const hint = c && DIMENSIONS.has(c.type) ? `<p class="muted">Drag the dimension to move it.</p>` : "";
-    sel = `<p>${label}</p>${hint}<div class="row">${c && DIMENSIONS.has(c.type) ? `<button data-act="edit">Edit value</button>` : ""}${c?.place ? `<button data-act="resetplace">Reset position</button>` : ""}<button data-act="delete">${icon("trash", 16)} Remove</button></div>`;
+    const dim = c && DIMENSIONS.has(c.type) ? `<div class="form">` +
+      `<label><span>Name</span><input data-dname="${c.id}" ${TEXT_INPUT} value="${escape(String(c.name))}"></label>` +
+      `<label><span>Value</span>${c.reference ? `<input readonly value="${fmtNum(dimValue(c)!)}">` : `<input data-dexpr="${c.id}" ${TEXT_INPUT} value="${escape(dimText(c))}">`}<em>${unitOf(dimKind(c))}</em></label>` +
+      `${c.expr ? `<div class="muted fx">= ${fmtKind(c.type === "Angle" ? (c.angle as number) : dimValue(c)!, dimKind(c))}</div>` : ""}</div>` +
+      `<label class="switch"><input type="checkbox" data-dref="${c.id}" ${c.reference ? "checked" : ""}><span>Measure only</span></label>` +
+      `<p class="muted">Use the name in other dimensions. Drag the dimension to move it.</p>` : "";
+    sel = `<p>${label}</p>${dim}<div class="row">${c?.place ? `<button data-act="resetplace">Reset position</button>` : ""}<button data-act="delete">${icon("trash", 16)} Remove</button></div>`;
   } else sel = `<p class="muted">Tap geometry to select it. Tap again to deselect.</p>`;
   let ga = `<p class="muted">Select one item to see it in geometric algebra.</p>`;
   if (inspected && inspected.id === inspectTarget()) {
@@ -780,13 +893,15 @@ for (const id of ["browser", "palette"]) {
     const t = ev.target as HTMLElement;
     const b = t.closest("button") as HTMLButtonElement | null;
     if (b?.dataset.del) return void (await run({ op: model.constraints.has(+b.dataset.del) ? "delete_constraint" : "delete_feature", id: +b.dataset.del }));
+    if (b?.dataset.pdel) return void (await run({ op: "delete_parameter", name: b.dataset.pdel }));
+    if (b?.dataset.act === "addparam") return addParameter();
     if (b?.dataset.act === "delete") return deleteSelection();
     if (b?.dataset.act === "clear") return void ((selection = []), changed());
     if (b?.dataset.act === "resetplace" && selectedItem != null) return void (await run({ op: "place", id: selectedItem, place: {} }));
     if (b?.dataset.act === "edit" && selectedItem != null) return editDimension(selectedItem, [vp.width / 2, vp.height / 3]);
-    if (t.tagName === "INPUT") return;
+    if (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "OPTION") return;
     const li = t.closest("li") as HTMLElement | null;
-    if (!li) return;
+    if (!li || li.classList.contains("param")) return;
     if (li.dataset.entity) {
       const id = +li.dataset.entity;
       if (mode.kind === "cmd") return pickFor(id);
@@ -804,12 +919,18 @@ for (const id of ["browser", "palette"]) {
       (opts as any)[t.dataset.opt] = t.checked;
       return redraw();
     }
-    if (t.dataset.dim) {
-      const c = model.constraints.get(+t.dataset.dim);
-      const x = Number(t.value.replace(",", "."));
-      if (!c || !Number.isFinite(x)) return toast("Please enter a number.", "error");
-      await run({ op: "set_value", id: c.id, value: c.type === "Angle" ? rad(x) : x });
-    }
+    const ok = (a: Answer | null) => a ?? renderPanels(); // put back what was typed if it failed
+    const id = +(t.dataset.dim ?? t.dataset.dexpr ?? t.dataset.dname ?? t.dataset.dref ?? NaN);
+    const c = model.constraints.get(id);
+    const text = t.value.trim();
+    if ((t.dataset.dim || t.dataset.dexpr) && c) return void (text && text !== dimText(c) ? ok(await run({ op: "set_value", id, value: text })) : renderPanels());
+    if (t.dataset.dname && c) return void ok(await run({ op: "rename", old: c.name, new: text }));
+    if (t.dataset.dref && c) return void ok(await run({ op: "reference", id, value: t.checked }));
+    const p = model.parameters.find((q) => q.name === (t.dataset.pname ?? t.dataset.pexpr ?? t.dataset.pkind));
+    if (!p) return;
+    if (t.dataset.pname) return void (text !== p.name ? ok(await run({ op: "rename", old: p.name, new: text })) : undefined);
+    if (t.dataset.pexpr) return void (text && text !== p.expr ? ok(await run({ op: "parameter", name: p.name, expr: text })) : renderPanels());
+    if (t.dataset.pkind) return void ok(await run({ op: "parameter", name: p.name, expr: p.expr, kind: t.value }));
   });
   el.addEventListener("mouseover", (ev) => {
     const li = (ev.target as HTMLElement).closest("li") as HTMLElement | null;

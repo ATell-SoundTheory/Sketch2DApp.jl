@@ -1,6 +1,6 @@
 // Client-side copy of the sketch, kept in sync from the server's change sets.
 
-import type { Answer, Changes, Constraint, Entity, Feature, SolveInfo, XY } from "./protocol";
+import type { Answer, Changes, Constraint, Entity, Feature, Param, SolveInfo, XY } from "./protocol";
 
 // fields of constraint specifications that hold entity ids
 const REF_KEYS = ["a", "b", "c", "e", "p", "q", "l", "v", "axis", "at"];
@@ -9,6 +9,7 @@ export class Model {
   entities = new Map<number, Entity>();
   constraints = new Map<number, Constraint>();
   features = new Map<number, Feature>();
+  parameters: Param[] = [];
   unit = "mm";
   solve: SolveInfo | null = null;
   dof: number | null = null;
@@ -20,6 +21,7 @@ export class Model {
     this.constraints.clear();
     this.features.clear();
     this.unit = state.unit;
+    this.parameters = state.parameters ?? [];
     for (const e of Object.values(state.entities)) this.entities.set((e as Entity).id, e as Entity);
     for (const c of Object.values(state.constraints)) this.constraints.set((c as Constraint).id, c as Constraint);
     for (const f of Object.values(state.features)) this.features.set((f as Feature).id, f as Feature);
@@ -44,6 +46,7 @@ export class Model {
     sync(this.entities, c.entities);
     sync(this.constraints, c.constraints);
     sync(this.features, c.features);
+    if (c.parameters) this.parameters = c.parameters;
     if (c.unit) this.unit = c.unit;
   }
 
