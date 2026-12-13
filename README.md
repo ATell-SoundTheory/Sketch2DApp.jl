@@ -31,7 +31,8 @@ hidden.
 - **Constrain**: coincident, horizontal/vertical, parallel, perpendicular, tangent, equal,
   concentric, collinear, midpoint, symmetric and fix
 - **Dimension**: tap a line for its length, a circle for its radius, two points for a
-  distance or two lines for an angle. Tap a dimension to change it.
+  distance or two lines for an angle. Tap a dimension to change it, or drag it to move it
+  (its position is saved with the sketch).
 
 Tools work either way round: select geometry and then pick a tool, or pick a tool and
 follow the prompt above the drawing. Values are typed into a small box next to where you

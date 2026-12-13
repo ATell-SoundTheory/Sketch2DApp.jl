@@ -205,22 +205,13 @@ function arrow(tip: XY, dir: XY): string {
   return `M${P(tip)}L${P(add(base, mul(n, 3)))}L${P(add(base, mul(n, -3)))}Z`;
 }
 
-/** A linear dimension between screen points a and b, drawn above (or right of) them. */
-function linearDim(a: XY, b: XY, text: string, cls: string, id: number, extraFrom?: XY): string {
-  if (dist(a, b) < 1) return "";
-  const u = norm(sub(b, a));
-  let n: XY = [u[1], -u[0]];
-  if (n[1] > 1e-9 || (Math.abs(n[1]) <= 1e-9 && n[0] < 0)) n = mul(n, -1);
-  const o = 24;
-  const a2 = add(a, mul(n, o));
-  const b2 = add(b, mul(n, o));
-  const ext = `M${P(add(a, mul(n, 5)))}L${P(add(a, mul(n, o + 5)))}M${P(add(b, mul(n, 5)))}L${P(add(b, mul(n, o + 5)))}` +
-    (extraFrom ? `M${P(extraFrom)}L${P(b)}` : "");
-  const m = mul(add(a2, b2), 0.5);
-  return `<g class="dim ${cls}" data-constraint="${id}"><path class="ext" d="${ext}"/><path class="dline" d="M${P(a2)}L${P(b2)}"/>` +
-    `<path class="arrow" d="${arrow(a2, mul(u, -1))}${arrow(b2, u)}"/>` +
-    `<text x="${f1(m[0])}" y="${f1(m[1] - 5)}" text-anchor="middle">${esc(text)}</text></g>`;
-}
+export type Place = Record<string, number>;
+
+/** The geometry a dimension is drawn from, in sketch units. */
+export type DimFrame =
+  | { kind: "linear"; a: XY; b: XY; n: XY; from?: XY; text: string }
+  | { kind: "radial"; center: XY; r: number; text: string; arc: { start: number; sweep: number } | null }
+  | { kind: "angle"; vtx: XY; a0: number; angle: number; text: string };
 
 function intersect(l1: { p: XY; d: XY }, l2: { p: XY; d: XY }): XY | null {
   const den = l1.d[0] * l2.d[1] - l1.d[1] * l2.d[0];
@@ -229,42 +220,43 @@ function intersect(l1: { p: XY; d: XY }, l2: { p: XY; d: XY }): XY | null {
   return add(l1.p, mul(l1.d, (w[0] * l2.d[1] - w[1] * l2.d[0]) / den));
 }
 
-function dimensionSvg(v: Viewport, m: Model, c: Constraint, cls: string): string {
+function linearFrame(a: XY, b: XY, text: string, from?: XY): DimFrame | null {
+  if (dist(a, b) < 1e-9) return null;
+  const u = norm(sub(b, a));
+  let n: XY = [-u[1], u[0]];
+  if (n[1] < -1e-9 || (Math.abs(n[1]) <= 1e-9 && n[0] < 0)) n = mul(n, -1); // above, or to the right
+  return { kind: "linear", a, b, n, from, text };
+}
+
+export function dimFrame(m: Model, c: Constraint): DimFrame | null {
   const ent = (k: string) => m.entities.get(c[k] as number);
-  const S = (p: XY) => v.toScreen(p);
   switch (c.type) {
     case "Distance": {
       const a = ent("a");
-      if (!a) return "";
+      if (!a) return null;
       const text = fmtNum(c.d as number);
-      if (c.b == null) return a.shape ? linearDim(S(a.shape.a!), S(a.shape.b!), text, cls, c.id) : "";
+      if (c.b == null) return a.shape ? linearFrame(a.shape.a!, a.shape.b!, text) : null;
       const b = ent("b");
-      if (!b) return "";
-      if (b.type === "point") return linearDim(S(a.xy!), S(b.xy!), text, cls, c.id);
+      if (!b) return null;
+      if (b.type === "point") return linearFrame(a.xy!, b.xy!, text);
       const l = lineOf(b);
       const t = (a.xy![0] - l.p[0]) * l.d[0] + (a.xy![1] - l.p[1]) * l.d[1];
-      return linearDim(S(a.xy!), S(add(l.p, mul(l.d, t))), text, cls, c.id);
+      return linearFrame(a.xy!, add(l.p, mul(l.d, t)), text);
     }
     case "HorizontalDistance":
     case "VerticalDistance": {
       const a = ent("a")?.xy;
       const b = ent("b")?.xy;
-      if (!a || !b) return "";
+      if (!a || !b) return null;
       const b2: XY = c.type === "HorizontalDistance" ? [b[0], a[1]] : [a[0], b[1]];
-      return linearDim(S(a), S(b2), fmtNum(Math.abs(c.d as number)), cls, c.id, S(b));
+      return linearFrame(a, b2, fmtNum(Math.abs(c.d as number)), b);
     }
     case "Radius":
     case "Diameter": {
       const sh = ent("c")?.shape;
-      if (!sh) return "";
-      const t = sh.type === "arc" ? sh.start! + sh.sweep! / 2 : Math.PI / 4;
-      const c0 = S(sh.center!);
-      const onc = S(add(sh.center!, [sh.radius! * Math.cos(t), sh.radius! * Math.sin(t)]));
-      const su = norm(sub(onc, c0));
-      const out = add(onc, mul(su, 24));
+      if (!sh) return null;
       const text = (c.type === "Radius" ? "R" : "⌀") + fmtNum((c.type === "Radius" ? c.r : c.d) as number);
-      return `<g class="dim ${cls}" data-constraint="${c.id}"><path class="dline" d="M${P(c0)}L${P(out)}"/><path class="arrow" d="${arrow(onc, su)}"/>` +
-        `<text x="${f1(out[0] + su[0] * 4)}" y="${f1(out[1] + su[1] * 4 + 4)}" text-anchor="${su[0] >= 0 ? "start" : "end"}">${esc(text)}</text></g>`;
+      return { kind: "radial", center: sh.center!, r: sh.radius!, text, arc: sh.type === "arc" ? { start: sh.start!, sweep: sh.sweep! } : null };
     }
     case "Angle": {
       let vtx: XY | null;
@@ -272,33 +264,89 @@ function dimensionSvg(v: Viewport, m: Model, c: Constraint, cls: string): string
       if (c.v != null) {
         vtx = ent("v")?.xy ?? null;
         const pa = ent("a")?.xy;
-        if (!vtx || !pa) return "";
+        if (!vtx || !pa) return null;
         d1 = norm(sub(pa, vtx));
       } else {
         const ea = ent("a");
         const eb = ent("b");
-        if (!ea || !eb) return "";
+        if (!ea || !eb) return null;
         const l1 = lineOf(ea);
         vtx = intersect(l1, lineOf(eb));
         d1 = l1.d;
       }
-      if (!vtx) return "";
+      if (!vtx) return null;
       const angle = c.angle as number;
-      const r = 36;
-      const vs = S(vtx);
-      const a0 = Math.atan2(d1[1], d1[0]);
-      const pts: XY[] = [];
-      for (let k = 0; k <= 24; k++) {
-        const t = a0 + (angle * k) / 24;
-        pts.push([vs[0] + r * Math.cos(t), vs[1] - r * Math.sin(t)]);
-      }
-      const mid = a0 + angle / 2;
-      const tp: XY = [vs[0] + (r + 16) * Math.cos(mid), vs[1] - (r + 16) * Math.sin(mid) + 4];
-      return `<g class="dim ${cls}" data-constraint="${c.id}"><path class="dline" d="M${pts.map(P).join("L")}"/>` +
-        `<text x="${f1(tp[0])}" y="${f1(tp[1])}" text-anchor="middle">${fmtNum((angle * 180) / Math.PI)}°</text></g>`;
+      return { kind: "angle", vtx, a0: Math.atan2(d1[1], d1[0]), angle, text: `${fmtNum((angle * 180) / Math.PI)}°` };
     }
   }
-  return "";
+  return null;
+}
+
+// defaults, in pixels so that new dimensions look the same at every zoom level
+const DEFAULT_OFFSET = 26;
+const DEFAULT_ARC = 38;
+
+/** The placement that puts a dimension's text at the world position w. */
+export function placementAt(f: DimFrame, w: XY): Place {
+  if (f.kind === "linear") return { offset: (w[0] - f.a[0]) * f.n[0] + (w[1] - f.a[1]) * f.n[1] };
+  if (f.kind === "radial") return { angle: Math.atan2(w[1] - f.center[1], w[0] - f.center[0]) };
+  return { radius: Math.max(dist(w, f.vtx), 1e-9) };
+}
+
+function dimSvg(v: Viewport, f: DimFrame, place: Place | undefined, cls: string, id: number): string {
+  const S = (p: XY) => v.toScreen(p);
+  const g = (body: string) => `<g class="dim ${cls}" data-constraint="${id}">${body}</g>`;
+  if (f.kind === "linear") {
+    const o = place?.offset ?? DEFAULT_OFFSET / v.scale;
+    const a2 = add(f.a, mul(f.n, o));
+    const b2 = add(f.b, mul(f.n, o));
+    const [sa, sb, sa2, sb2] = [S(f.a), S(f.b), S(a2), S(b2)];
+    const out = norm(sub(sa2, sa)); // screen direction away from the geometry
+    const gap = (p: XY, q: XY) => (dist(p, q) > 6 ? `M${P(add(p, mul(out, 4)))}L${P(add(q, mul(out, 5)))}` : "");
+    const ext = gap(sa, sa2) + gap(sb, sb2) + (f.from ? `M${P(S(f.from))}L${P(sb)}` : "");
+    const u = norm(sub(sb2, sa2));
+    const m = mul(add(sa2, sb2), 0.5);
+    const up = out[1] <= 0 ? -5 : 14; // text on the far side of the dimension line
+    return g(`<path class="ext" d="${ext}"/><path class="dline" d="M${P(sa2)}L${P(sb2)}"/>` +
+      `<path class="arrow" d="${arrow(sa2, mul(u, -1))}${arrow(sb2, u)}"/><rect class="hit" x="${f1(m[0] - 24)}" y="${f1(m[1] - 16)}" width="48" height="26"/>` +
+      `<text x="${f1(m[0])}" y="${f1(m[1] + up)}" text-anchor="middle">${esc(f.text)}</text>`);
+  }
+  if (f.kind === "radial") {
+    const t = place?.angle ?? (f.arc ? f.arc.start + f.arc.sweep / 2 : Math.PI / 4);
+    const c0 = S(f.center);
+    const onc = S(add(f.center, [f.r * Math.cos(t), f.r * Math.sin(t)]));
+    const su = norm(sub(onc, c0));
+    const out = add(onc, mul(su, 24));
+    // a leader outside an arc's sweep gets a thin extension of the arc from its nearest end
+    let ext = "";
+    if (f.arc && !inSweep(t, f.arc.start, f.arc.sweep)) {
+      const wrap = (x: number) => ((((x + Math.PI) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)) - Math.PI;
+      const ends = [f.arc.start, f.arc.start + f.arc.sweep];
+      const e = Math.abs(wrap(t - ends[0])) < Math.abs(wrap(t - ends[1])) ? ends[0] : ends[1];
+      const delta = wrap(t - e);
+      const pts = Array.from({ length: 17 }, (_, k) => S(add(f.center, [f.r * Math.cos(e + (delta * k) / 16), f.r * Math.sin(e + (delta * k) / 16)])));
+      ext = `<path class="ext" d="M${pts.map(P).join("L")}"/>`;
+    }
+    return g(`${ext}<path class="dline" d="M${P(c0)}L${P(out)}"/><path class="arrow" d="${arrow(onc, su)}"/>` +
+      `<circle class="hit" cx="${f1(out[0])}" cy="${f1(out[1])}" r="16"/>` +
+      `<text x="${f1(out[0] + su[0] * 4)}" y="${f1(out[1] + su[1] * 4 + 4)}" text-anchor="${su[0] >= 0 ? "start" : "end"}">${esc(f.text)}</text>`);
+  }
+  const r = (place?.radius ?? DEFAULT_ARC / v.scale) * v.scale;
+  const vs = S(f.vtx);
+  const pts: XY[] = [];
+  for (let k = 0; k <= 24; k++) {
+    const t = f.a0 + (f.angle * k) / 24;
+    pts.push([vs[0] + r * Math.cos(t), vs[1] - r * Math.sin(t)]);
+  }
+  const mid = f.a0 + f.angle / 2;
+  const tp: XY = [vs[0] + (r + 16) * Math.cos(mid), vs[1] - (r + 16) * Math.sin(mid) + 4];
+  return g(`<path class="dline" d="M${pts.map(P).join("L")}"/><circle class="hit" cx="${f1(tp[0])}" cy="${f1(tp[1] - 4)}" r="16"/>` +
+    `<text x="${f1(tp[0])}" y="${f1(tp[1])}" text-anchor="middle">${esc(f.text)}</text>`);
+}
+
+function dimensionSvg(v: Viewport, m: Model, c: Constraint, cls: string): string {
+  const f = dimFrame(m, c);
+  return f ? dimSvg(v, f, c.place as Place | undefined, cls, c.id) : "";
 }
 
 export const DIMENSIONS = new Set(["Distance", "HorizontalDistance", "VerticalDistance", "Radius", "Diameter", "Angle"]);

@@ -2,7 +2,7 @@ import "./style.css";
 import { icon } from "./icons";
 import { Model } from "./model";
 import { Connection, type Answer, type Constraint, type Entity, type XY } from "./protocol";
-import { DIMENSIONS, GLYPH, Viewport, dist, extentPoints, fmtNum, lineOf, pick, pickFeature, render, sub } from "./view";
+import { DIMENSIONS, GLYPH, Viewport, dimFrame, dist, extentPoints, fmtNum, lineOf, pick, pickFeature, placementAt, render, sub, type Place } from "./view";
 
 const $ = (id: string) => document.getElementById(id)!;
 const conn = new Connection();
@@ -740,7 +740,8 @@ function renderPalette(): void {
     const c = model.constraints.get(selectedItem);
     const f = model.features.get(selectedItem);
     const label = c ? `${cname(c)} <span class="muted">${model.refs(c).map(name).join(", ")}</span>` : f ? FNAME[f.type] ?? f.type : "";
-    sel = `<p>${label}</p><div class="row">${c && DIMENSIONS.has(c.type) ? `<button data-act="edit">Edit value</button>` : ""}<button data-act="delete">${icon("trash", 16)} Remove</button></div>`;
+    const hint = c && DIMENSIONS.has(c.type) ? `<p class="muted">Drag the dimension to move it.</p>` : "";
+    sel = `<p>${label}</p>${hint}<div class="row">${c && DIMENSIONS.has(c.type) ? `<button data-act="edit">Edit value</button>` : ""}${c?.place ? `<button data-act="resetplace">Reset position</button>` : ""}<button data-act="delete">${icon("trash", 16)} Remove</button></div>`;
   } else sel = `<p class="muted">Tap geometry to select it. Tap again to deselect.</p>`;
   let ga = `<p class="muted">Select one item to see it in geometric algebra.</p>`;
   if (inspected && inspected.id === inspectTarget()) {
@@ -781,6 +782,7 @@ for (const id of ["browser", "palette"]) {
     if (b?.dataset.del) return void (await run({ op: model.constraints.has(+b.dataset.del) ? "delete_constraint" : "delete_feature", id: +b.dataset.del }));
     if (b?.dataset.act === "delete") return deleteSelection();
     if (b?.dataset.act === "clear") return void ((selection = []), changed());
+    if (b?.dataset.act === "resetplace" && selectedItem != null) return void (await run({ op: "place", id: selectedItem, place: {} }));
     if (b?.dataset.act === "edit" && selectedItem != null) return editDimension(selectedItem, [vp.width / 2, vp.height / 3]);
     if (t.tagName === "INPUT") return;
     const li = t.closest("li") as HTMLElement | null;
@@ -1036,7 +1038,7 @@ const screenPos = (ev: { clientX: number; clientY: number }): XY => {
 };
 
 const pointers = new Map<number, XY>();
-type Gesture = { kind: "tap" | "pan" | "drag"; start: XY; touch: boolean; target: Element | null; ox: number; oy: number; id?: number };
+type Gesture = { kind: "tap" | "pan" | "drag" | "dim"; start: XY; touch: boolean; target: Element | null; ox: number; oy: number; id?: number; before?: Place };
 let gesture: Gesture | null = null;
 let pinch: { d0: number; w0: XY; s0: number } | null = null;
 let dragInFlight = false;
@@ -1070,6 +1072,11 @@ svg.addEventListener("pointerdown", (ev) => {
     svg.setPointerCapture(ev.pointerId);
   } catch {
     // synthetic pointers cannot be captured
+  }
+  if (ev.isPrimary) {
+    // a new first finger or button press: nothing else can still be down
+    pointers.clear();
+    pinch = null;
   }
   pointers.set(ev.pointerId, s);
   if (pointers.size === 2) {
@@ -1107,11 +1114,27 @@ svg.addEventListener("pointermove", (ev) => {
   if (!g) return;
   if (g.kind === "tap") {
     if (dist(s, g.start) < (g.touch ? 10 : 4)) return;
-    const p = mode.kind === "select" ? pick(vp, model, g.start, g.touch ? 18 : 9, (e) => e.type === "point") : null;
-    if (p != null) {
+    const dim = mode.kind === "select" ? (g.target?.closest?.(".dim[data-constraint]") as HTMLElement | null) : null;
+    const p = mode.kind === "select" && !dim ? pick(vp, model, g.start, g.touch ? 18 : 9, (e) => e.type === "point") : null;
+    if (dim) {
+      g.kind = "dim";
+      g.id = +dim.dataset.constraint!;
+      g.before = model.constraints.get(g.id)?.place as Place | undefined;
+      selection = [];
+      selectedItem = g.id;
+    } else if (p != null) {
       g.kind = "drag";
       g.id = p;
     } else g.kind = "pan";
+  }
+  if (g.kind === "dim") {
+    const c = model.constraints.get(g.id!);
+    const f = c ? dimFrame(model, c) : null;
+    if (c && f) {
+      c.place = placementAt(f, vp.toWorld(s));
+      redraw();
+    }
+    return;
   }
   if (g.kind === "pan") {
     vp.ox = g.ox + s[0] - g.start[0];
@@ -1122,6 +1145,15 @@ svg.addEventListener("pointermove", (ev) => {
     sendDrag(g.id!);
   }
 });
+
+async function endDimDrag(id: number, before: Place | undefined): Promise<void> {
+  const c = model.constraints.get(id);
+  if (!c?.place) return;
+  if (!(await run({ op: "place", id, place: c.place }))) {
+    c.place = before;
+    redraw();
+  }
+}
 
 async function endDrag(): Promise<void> {
   while (dragInFlight) await new Promise((r) => setTimeout(r, 5));
@@ -1139,6 +1171,7 @@ function pointerEnd(ev: PointerEvent, cancelled: boolean): void {
   gesture = null;
   if (!g) return;
   if (g.kind === "drag") void endDrag();
+  else if (g.kind === "dim") void endDimDrag(g.id!, g.before);
   else if (g.kind === "tap" && !cancelled) void onTap(g.start, g.target, g.touch);
 }
 svg.addEventListener("pointerup", (ev) => pointerEnd(ev, false));
