@@ -143,18 +143,18 @@ function shapePath(v: Viewport, sh: Shape): string {
   const c = sh.center!;
   const r = sh.radius!;
   const R = f1(r * v.scale);
-  if (sh.type === "circle" || Math.abs(sh.sweep!) >= 2 * Math.PI - 1e-9) {
-    const [sx, sy] = v.toScreen(c);
-    const k = r * v.scale;
-    return `M${f1(sx + k)} ${f1(sy)}A${R} ${R} 0 1 0 ${f1(sx - k)} ${f1(sy)}A${R} ${R} 0 1 0 ${f1(sx + k)} ${f1(sy)}`;
-  }
-  const t0 = sh.start!;
-  const t1 = t0 + sh.sweep!;
-  const a = v.toScreen([c[0] + r * Math.cos(t0), c[1] + r * Math.sin(t0)]);
-  const b = v.toScreen([c[0] + r * Math.cos(t1), c[1] + r * Math.sin(t1)]);
-  const large = Math.abs(sh.sweep!) > Math.PI ? 1 : 0;
-  const flag = sh.sweep! > 0 ? 0 : 1; // the y flip reverses the sweep direction
-  return `M${P(a)}A${R} ${R} 0 ${large} ${flag} ${P(b)}`;
+  const full = sh.type === "circle" || Math.abs(sh.sweep!) >= 2 * Math.PI - 1e-9;
+  const t0 = full ? 0 : sh.start!;
+  const sweep = full ? 2 * Math.PI : sh.sweep!;
+  // Arcs go out in pieces of at most a quarter turn: SVG finds an arc's center from its
+  // rounded end points and radius, which is ill-conditioned near half turns (rounding
+  // there moved the centers of half circles by pixels, stretching circles).
+  const n = Math.max(1, Math.ceil(Math.abs(sweep) / (Math.PI / 2) - 1e-9));
+  const flag = sweep > 0 ? 0 : 1; // the y flip reverses the sweep direction
+  const at = (t: number) => v.toScreen([c[0] + r * Math.cos(t), c[1] + r * Math.sin(t)]);
+  let d = `M${P(at(t0))}`;
+  for (let k = 1; k <= n; k++) d += `A${R} ${R} 0 0 ${flag} ${P(at(t0 + (sweep * k) / n))}`;
+  return full ? d + "Z" : d;
 }
 
 function linePath(v: Viewport, e: Entity): string {
